@@ -10,8 +10,6 @@ This project implements the protocol described in [Wiggers (2020), IACR ePrint 2
 
 <img width="765" height="476" alt="Screenshot 2026-05-25 002611" src="https://github.com/user-attachments/assets/5168da5a-49c8-4889-aa62-edd902cbfe9b" />
 
-<img width="670" height="392" alt="Screenshot 2026-05-25 003340" src="https://github.com/user-attachments/assets/5f4a71e6-259d-4e5b-b9bc-b12745dd807f" />
-
 ---
 
 ## Table of Contents
@@ -110,6 +108,8 @@ There are two transport paths:
 ---
 
 <img width="929" height="475" alt="Screenshot 2026-05-25 002844" src="https://github.com/user-attachments/assets/fb1ef29e-a8cb-4562-8d6d-5abd54e19845" />
+
+<img width="670" height="392" alt="Screenshot 2026-05-25 003340" src="https://github.com/user-attachments/assets/5f4a71e6-259d-4e5b-b9bc-b12745dd807f" />
 
 <img width="935" height="445" alt="Screenshot 2026-05-25 003210" src="https://github.com/user-attachments/assets/a68f52d8-c06c-434f-8c48-d434b00555ed" />
 
