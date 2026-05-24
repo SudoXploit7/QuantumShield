@@ -1,0 +1,58 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Runtime state (generated at startup, not for version control)
+dashboard/runtime_state.json
+dashboard/demo_mode.json
+dashboard/events.json
+
+# Certificates (generated locally)
+TLS_server.crt
+TLS_server.key
+
+# Temporary files
+/tmp/*.pdf
+*.log
+
+# Environment variables
+.env
+.env.local
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Benchmark/temp outputs
+*.csv
+*.json

@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>QuantumShield · Post-Quantum Security Platform</title>
+    <!-- Browser KEMTLS: two-round handshake via /kemtls/browser-handshake + /kemtls/browser-encap (client encapsulates). -->
+
+    <!-- Premium Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Space+Grotesk:wght@500;600;700&display=swap"
+        rel="stylesheet">
+
+    <!-- Styles -->
+    <link rel="stylesheet" href="/static/dashboard.css">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+</head>
+
+<body>
+    <!-- Particle network background -->
+    <canvas id="particleCanvas" data-accent="kemtls"></canvas>
+    <div class="dashboard-container" style="position:relative;z-index:1;">
+        <!-- Header -->
+        <header class="dashboard-header">
+            <div class="header-left">
+                <h1><i class="fas fa-shield-halved"></i> QuantumShield</h1>
+            </div>
+            <div class="header-right">
+                <!-- Hamburger — only visible on mobile/tablet -->
+                <button class="sidebar-toggle" id="sidebarToggle" onclick="toggleSidebar()" title="Menu" aria-label="Toggle sidebar">
+                    <i class="fas fa-bars"></i>
+                </button>
+                <div class="connection-status" id="connectionStatus">
+                    <i class="fas fa-circle"></i>
+                    <span class="hdr-text">Connecting...</span>
+                </div>
+                <button class="theme-toggle" id="themeToggle" onclick="toggleTheme()" title="Toggle theme">
+                    <i class="fas fa-moon" id="themeIcon"></i>
+                </button>
+                <button class="btn btn-primary hdr-btn" onclick="runAllTests()" title="Run All Tests">
+                    <i class="fas fa-play"></i><span class="hdr-text"> Run All Tests</span>
+                </button>
+                <button id="logoutBtn" class="hdr-btn hdr-logout" onclick="handleLogout()"
+                    title="Sign out"
+                    style="padding:0.45rem 1rem;font-size:0.85rem;font-weight:600;border-radius:8px;
+                           background:rgba(239,68,68,0.12);color:#f87171;
+                           border:1px solid rgba(239,68,68,0.35);cursor:pointer;
+                           transition:background 0.2s,box-shadow 0.2s;display:flex;align-items:center;gap:6px;"
+                    onmouseenter="this.style.background='rgba(239,68,68,0.22)';this.style.boxShadow='0 2px 10px rgba(239,68,68,0.2)'"
+                    onmouseleave="this.style.background='rgba(239,68,68,0.12)';this.style.boxShadow='none'">
+                    <i class="fas fa-right-from-bracket"></i><span class="hdr-text"> Logout</span>
+                </button>
+            </div>
+        </header>
+
+        <!-- Sidebar backdrop (mobile overlay) -->
+        <div class="sidebar-backdrop" id="sidebarBackdrop" onclick="toggleSidebar()"></div>
+        <div class="dashboard-content">
+            <!-- Modern Sidebar -->
+            <aside class="sidebar">
+                <nav class="sidebar-nav">
+                    <a href="#tests" class="nav-item active" data-view="tests">
+                        <i class="fas fa-flask"></i>
+                        <span>Test Cases</span>
+                    </a>
+                    <a href="#monitor" class="nav-item" data-view="monitor">
+                        <i class="fas fa-chart-line"></i>
+                        <span>Monitor</span>
+                    </a>
+                    <a href="#results" class="nav-item" data-view="results">
+                        <i class="fas fa-clipboard-check"></i>
+                        <span>Results</span>
+                    </a>
+                    <a href="#logs" class="nav-item" data-view="logs">
+                        <i class="fas fa-terminal"></i>
+                        <span>Live Logs</span>
+                    </a>
+                    <a href="#benchmark" class="nav-item" data-view="benchmark">
+                        <i class="fas fa-bolt"></i>
+                        <span>Benchmark</span>
+                    </a>
+                </nav>
+
+                <!-- Stats Widget -->
+                <div class="test-summary">
+                    <h3>Test Overview</h3>
+                    <div class="summary-stats">
+                        <div class="stat">
+                            <span class="stat-value" id="totalTests">0</span>
+                            <span class="stat-label">Total</span>
+                        </div>
+                        <div class="stat stat-success">
+                            <span class="stat-value" id="passedTests">0</span>
+                            <span class="stat-label">Passed</span>
+                        </div>
+                        <div class="stat stat-danger">
+                            <span class="stat-value" id="failedTests">0</span>
+                            <span class="stat-label">Failed</span>
+                        </div>
+                        <div class="stat stat-warning">
+                            <span class="stat-value" id="runningTests">0</span>
+                            <span class="stat-label">Active</span>
+                        </div>
+                    </div>
+                </div>
+            </aside>
+
+            <!-- Main Content -->
+            <main class="main-content">
+                <!-- Test Cases View -->
+                <div id="testsView" class="view active">
+                    <div class="view-header">
+                        <h2>Test Cases</h2>
+                        <div class="view-actions">
+                            <div class="filter-group">
+                                <label>Filter:</label>
+                                <select id="testTypeFilter" onchange="filterTests()">
+                                    <option value="all">All Types</option>
+                                    <option value="protocol">Protocol</option>
+                                    <option value="security">Security</option>
+                                    <option value="performance">Performance</option>
+                                    <option value="failure">Failure</option>
+                                </select>
+                            </div>
+                            <button class="btn btn-secondary" onclick="showCreateTestModal()">
+                                <i class="fas fa-plus"></i> New Test
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Test Grid -->
+                    <div class="test-grid" id="testGrid">
+                        <!-- Dynamic content -->
+                    </div>
+                </div>
+
+                <!-- System Monitor View -->
+                <div id="monitorView" class="view">
+                    <div class="view-header">
+                        <h2>System Monitor</h2>
+                        <div class="view-actions">
+                            <span class="last-update">Updated: <span id="lastUpdate">-</span></span>
+                        </div>
+                    </div>
+
+                    <!-- Metrics Grid -->
+                    <div class="metrics-grid">
+                        <!-- Server Status -->
+                        <div class="metric-card">
+                            <div class="metric-header">
+                                <h3><i class="fas fa-server"></i> Server</h3>
+                                <span class="status-badge passed" id="serverStatus">Online</span>
+                            </div>
+                            <div class="metric-body">
+                                <div class="metric-item">
+                                    <span class="label">Uptime</span>
+                                    <span class="value" id="serverUptime">-</span>
+                                </div>
+                                <div class="metric-item">
+                                    <span class="label">Sessions</span>
+                                    <span class="value" id="activeSessions">0</span>
+                                </div>
+                                <div class="metric-item">
+                                    <span class="label">Handshakes</span>
+                                    <span class="value" id="totalHandshakes">0</span>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Performance -->
+                        <div class="metric-card">
+                            <div class="metric-header">
+                                <h3><i class="fas fa-gauge-high"></i> Performance</h3>
+                            </div>
+                            <div class="metric-body">
+                                <div class="metric-item">
+                                    <span class="label">Rate</span>
+                                    <span class="value" id="handshakesPerSec">0/s</span>
+                                </div>
+                                <div class="metric-item">
+                                    <span class="label">Latency</span>
+                                    <span class="value" id="avgLatency">0 ms</span>
+                                </div>
+                                <div class="metric-item">
+                                    <span class="label">Throughput</span>
+                                    <span class="value" id="throughput">0 KB/s</span>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Statistics -->
+                        <div class="metric-card">
+                            <div class="metric-header">
+                                <h3><i class="fas fa-chart-bar"></i> Statistics</h3>
+                            </div>
+                            <div class="metric-body">
+                                <div class="metric-item">
+                                    <span class="label">Total</span>
+                                    <span class="value" id="totalTestsRun">0</span>
+                                </div>
+                                <div class="metric-item">
+                                    <span class="label">Success</span>
+                                    <span class="value" id="successfulTests">0</span>
+                                </div>
+                                <div class="metric-item">
+                                    <span class="label">Failed</span>
+                                    <span class="value" id="failedTestsCount">0</span>
+                                </div>
+                            </div>
+                        </div>
+
+
+                    </div>
+
+                    <!-- Charts -->
+                    <div class="charts-grid">
+                        <div class="chart-card">
+                            <h3>Throughput Over Time</h3>
+                            <canvas id="throughputChart"></canvas>
+                        </div>
+                        <div class="chart-card">
+                            <h3>Latency Distribution</h3>
+                            <canvas id="latencyChart"></canvas>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Results View -->
+                <div id="resultsView" class="view">
+                    <div class="view-header">
+                        <h2>Results</h2>
+                    </div>
+                    <div id="resultsContent" class="results-content">
+                        <!-- Dynamic content -->
+                    </div>
+                </div>
+
+                <!-- Logs View -->
+                <div id="logsView" class="view">
+                    <div class="view-header">
+                        <h2>Live Logs</h2>
+                        <div class="view-actions">
+                            <button class="btn btn-secondary" onclick="clearLogs()">
+                                <i class="fas fa-trash-alt"></i> Clear
+                            </button>
+                            <label class="checkbox-label">
+                                <input type="checkbox" id="autoScroll" checked>
+                                Auto-scroll
+                            </label>
+                        </div>
+                    </div>
+                    <div class="logs-container" id="logsContainer">
+                        <!-- Dynamic logs -->
+                    </div>
+                </div>
+                <!-- Benchmark View -->
+                <div id="benchmarkView" class="view">
+                    <div class="view-header">
+                        <h2><i class="fas fa-bolt" style="color:#4f8ef7"></i> KEMTLS vs PQ-TLS Benchmark</h2>
+                        <div class="view-actions">
+                            <button class="btn btn-primary" id="runBenchmarkBtn" onclick="runPQTLSComparison()">
+                                <i class="fas fa-play"></i> Run Live Comparison
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Status banner -->
+                    <div id="benchmarkStatus"
+                        style="display:none; margin-bottom:1.5rem; padding:0.85rem 1.2rem; border-radius:10px; background:var(--bg-secondary); border-left:4px solid #4f8ef7; font-size:0.95rem; color:var(--text-secondary);">
+                        <i class="fas fa-spinner fa-spin" id="benchmarkSpinner"></i>
+                        <span id="benchmarkStatusText">Running 50 iterations of ML-KEM-768 + ML-DSA-65…</span>
+                    </div>
+
+                    <!-- Results panel (hidden until run) -->
+                    <div id="benchmarkResults" style="display:none">
+
+                        <!-- Bar chart -->
+                        <div class="metric-card" style="margin-bottom:1.5rem; padding:1.5rem 2rem">
+                            <div class="metric-header" style="margin-bottom:1.5rem">
+                                <h3 style="font-size:1rem">Mean Handshake Latency (ms) 1000 Iterations (20 Warmup)</h3>
+                            </div>
+                            <div id="barsContainer" style="display:flex; flex-direction:column; gap:1.2rem"></div>
+                        </div>
+
+                        <!-- Stats table -->
+                        <div class="metric-card" style="padding:1.5rem 2rem; margin-bottom:1.5rem">
+                            <div class="metric-header" style="margin-bottom:1rem">
+                                <h3 style="font-size:1rem">Detailed Statistics</h3>
+                            </div>
+                            <table style="width:100%; border-collapse:collapse; font-size:0.9rem" id="benchmarkTable">
+                                <thead>
+                                    <tr style="border-bottom:1px solid var(--border-color)">
+                                        <th
+                                            style="padding:0.6rem 0.5rem; text-align:left; color:var(--text-muted); font-weight:600">
+                                            Protocol</th>
+                                        <th
+                                            style="padding:0.6rem 0.5rem; text-align:right; color:var(--text-muted); font-weight:600">
+                                            Mean (ms)</th>
+                                        <th
+                                            style="padding:0.6rem 0.5rem; text-align:right; color:var(--text-muted); font-weight:600">
+                                            Median (ms)</th>
+                                        <th
+                                            style="padding:0.6rem 0.5rem; text-align:right; color:var(--text-muted); font-weight:600">
+                                            Stdev (ms)</th>
+                                        <th
+                                            style="padding:0.6rem 0.5rem; text-align:right; color:var(--text-muted); font-weight:600">
+                                            Min (ms)</th>
+                                        <th
+                                            style="padding:0.6rem 0.5rem; text-align:right; color:var(--text-muted); font-weight:600">
+                                            Max (ms)</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="benchmarkTableBody"></tbody>
+                            </table>
+                        </div>
+
+                        <!-- Advantage callout -->
+                        <div id="advantageCallout"
+                            style="padding:1rem 1.4rem; border-radius:10px; background:linear-gradient(135deg,rgba(79,142,247,0.12),rgba(16,185,129,0.08)); border:1px solid rgba(79,142,247,0.25); font-weight:500">
+                        </div>
+
+                        <!-- Method note -->
+                        <p style="margin-top:1rem; font-size:0.8rem; color:var(--text-muted); line-height:1.6">
+                            <strong>Model:</strong> PQ-TLS emulated as KEMTLS + an extra Certificate + CertificateVerify
+                            round-trip
+                            (Sign + Verify of cert transcript hash) per <em>Wiggers, KEMTLS (IACR 2020/534) §4</em>.
+                            All operations performed with REAL ML-KEM-768 / ML-DSA-65 via liboqs.
+                        </p>
+                    </div>
+
+                    <!-- Empty state -->
+                    <div id="benchmarkEmpty" style="text-align:center; padding:4rem 2rem; color:var(--text-muted)">
+                        <i class="fas fa-bolt"
+                            style="font-size:3rem; opacity:0.25; display:block; margin-bottom:1rem"></i>
+                        <p style="font-size:1.05rem; margin:0">Click <strong>Run Live Comparison</strong> to measure
+                            KEMTLS vs PQ-TLS handshake latency in real time.</p>
+                        <p style="font-size:0.85rem; margin-top:0.5rem">Runs 1000 iterations (20 warmup) using real ML-KEM-768 +
+                            ML-DSA-65 takes ~60-90 seconds.</p>
+                    </div>
+                </div>
+
+            </main>
+        </div>
+    </div>
+
+    <!-- Test Detail Modal -->
+    <div id="testDetailModal" class="modal">
+        <div class="modal-content large">
+            <div class="modal-header">
+                <h2 id="testDetailTitle">Test Details</h2>
+                <button class="modal-close" onclick="closeTestDetailModal()">&times;</button>
+            </div>
+            <div class="modal-body" id="testDetailBody">
+                <!-- Dynamic content -->
+            </div>
+        </div>
+    </div>
+
+    <!-- Create Test Modal -->
+    <div id="createTestModal" class="modal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2>Create Test</h2>
+                <button class="modal-close" onclick="closeCreateTestModal()">&times;</button>
+            </div>
+            <div class="modal-body">
+                <form id="createTestForm" onsubmit="createTest(event)">
+                    <div class="form-group">
+                        <label>Test Name</label>
+                        <input type="text" name="name" required placeholder="Enter test name">
+                    </div>
+                    <div class="form-group">
+                        <label>Test Type</label>
+                        <select name="type" required>
+                            <option value="protocol">Protocol Flow</option>
+                            <option value="security">Security Validation</option>
+                            <option value="performance">Performance Test</option>
+                            <option value="failure">Failure Injection</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>Description</label>
+                        <textarea name="description" rows="3" placeholder="Describe this test"></textarea>
+                    </div>
+                    <div class="form-row">
+                        <div class="form-group">
+                            <label>KEM Algorithm</label>
+                            <select name="kemAlgorithm">
+                                <option value="Kyber512">Kyber512</option>
+                                <option value="ML-KEM-768" selected>ML-KEM-768</option>
+                                <option value="Kyber1024">Kyber1024</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label>Signature Algorithm</label>
+                            <select name="signatureAlgorithm">
+                                <option value="Dilithium2">Dilithium2</option>
+                                <option value="ML-DSA-65" selected>ML-DSA-65</option>
+                                <option value="Dilithium5">Dilithium5</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label>Failure Mode</label>
+                        <select name="failureMode">
+                            <option value="none">None</option>
+                            <option value="invalid_signature">Invalid Signature</option>
+                            <option value="corrupt_ciphertext">Corrupt Ciphertext</option>
+                            <option value="timeout">Timeout</option>
+                            <option value="wrong_keys">Wrong Keys</option>
+                        </select>
+                    </div>
+                    <div class="form-actions">
+                        <button type="button" class="btn btn-secondary" onclick="closeCreateTestModal()">Cancel</button>
+                        <button type="submit" class="btn btn-primary">Create</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- Toast Container -->
+    <div id="toastContainer" class="toast-container"></div>
+
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="/static/particles.js"></script>
+    <script src="/static/dashboard.js"></script>
+    <script>
+        /* Mobile sidebar toggle — layout only, no crypto touched */
+        function toggleSidebar() {
+            document.querySelector('.sidebar').classList.toggle('sidebar-open');
+            document.getElementById('sidebarBackdrop').classList.toggle('active');
+            document.body.classList.toggle('sidebar-is-open');
+        }
+        /* Close sidebar when a nav item is clicked on mobile */
+        document.querySelectorAll('.nav-item').forEach(function(item) {
+            item.addEventListener('click', function() {
+                if (window.innerWidth <= 1024) {
+                    document.querySelector('.sidebar').classList.remove('sidebar-open');
+                    document.getElementById('sidebarBackdrop').classList.remove('active');
+                    document.body.classList.remove('sidebar-is-open');
+                }
+            });
+        });
+    </script>
+</body>
+
+</html>
