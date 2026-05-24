@@ -8,13 +8,9 @@ This project implements the protocol described in [Wiggers (2020), IACR ePrint 2
 
 ---
 
-<!-- SCREENSHOT PLACEHOLDER
-     Place a full-width screenshot of the login page here showing the
-     KEMTLS handshake flow panel on the right side completing all 8 steps.
-     Ideal: dark theme, all steps green/completed, token display visible at bottom.
-     Suggested filename: docs/screenshots/login-flow.png
-     Markdown: ![KEMTLS Login Flow](docs/screenshots/login-flow.png)
--->
+<img width="765" height="476" alt="Screenshot 2026-05-25 002611" src="https://github.com/user-attachments/assets/5168da5a-49c8-4889-aa62-edd902cbfe9b" />
+
+<img width="670" height="392" alt="Screenshot 2026-05-25 003340" src="https://github.com/user-attachments/assets/5f4a71e6-259d-4e5b-b9bc-b12745dd807f" />
 
 ---
 
@@ -71,15 +67,15 @@ OIDC ID Tokens are signed with **ML-DSA-65** (NIST FIPS 204) for independent thi
 │                        Client Side                              │
 │                                                                 │
 │  Browser / CLI / Test Client                                    │
-│  ┌──────────────────┐   ┌─────────────────────────────────┐    │
-│  │  login.js        │   │  kemtls_client_tcp.py           │    │
-│  │  (hybrid KEMTLS) │   │  KEMTLSTCPSession               │    │
-│  │  ECDH P-256 wrap │   │  kemtls_http_adapter.py         │    │
-│  └────────┬─────────┘   └──────────────┬────────────────── ┘   │
+│  ┌──────────────────┐   ┌─────────────────────────────────┐     │
+│  │  login.js        │   │  kemtls_client_tcp.py           │     │
+│  │  (hybrid KEMTLS) │   │  KEMTLSTCPSession               │     │
+│  │  ECDH P-256 wrap │   │  kemtls_http_adapter.py         │     │
+│  └────────┬─────────┘   └──────────────┬────────────────── ┘    │
 └───────────┼──────────────────────────── ┼───────────────────────┘
             │ HTTPS / TCP                 │ Raw TCP :9001
 ┌───────────┼─────────────────────────────┼───────────────────────┐
-│           │          Server Side        │                        │
+│           │          Server Side        │                       │
 │  ┌────────▼────────────────────────┐   ┌▼────────────────────┐  │
 │  │  web_demo/server.py (Flask)     │   │ kemtls_server_tcp.py│  │
 │  │  :9000                          │   │ :9999 / :9001       │  │
@@ -89,13 +85,13 @@ OIDC ID Tokens are signed with **ML-DSA-65** (NIST FIPS 204) for independent thi
 │  │  /oidc/token                    │   │                     │  │
 │  │  /oidc/userinfo                 │   └─────────────────────┘  │
 │  └────────────────────────────────┘                             │
-│                                                                  │
+│                                                                 │
 │  ┌─────────────────────────────────────────────────────────┐    │
 │  │  kemtls/handshake.py     ·   kemtls/channel.py          │    │
 │  │  KEMTLSHandshake             SecureChannel              │    │
 │  │  ML-KEM-768 keygen/encap/decap   AES-256-GCM encrypt    │    │
 │  └─────────────────────────────────────────────────────────┘    │
-│                                                                  │
+│                                                                 │
 │  ┌─────────────────────────────────────────────────────────┐    │
 │  │  web_demo/pq_crypto_real.py                             │    │
 │  │  RealKEMTLS   ·   PQTokenService                        │    │
@@ -113,13 +109,11 @@ There are two transport paths:
 
 ---
 
-<!-- SCREENSHOT PLACEHOLDER
-     Place a screenshot of the dashboard here showing the live test runner
-     panel with several tests passing (green checkmarks), the cryptographic
-     metrics panel, and the active session list.
-     Suggested filename: docs/screenshots/dashboard.png
-     Markdown: ![Dashboard](docs/screenshots/dashboard.png)
--->
+<img width="929" height="475" alt="Screenshot 2026-05-25 002844" src="https://github.com/user-attachments/assets/fb1ef29e-a8cb-4562-8d6d-5abd54e19845" />
+
+<img width="935" height="445" alt="Screenshot 2026-05-25 003210" src="https://github.com/user-attachments/assets/a68f52d8-c06c-434f-8c48-d434b00555ed" />
+
+<img width="434" height="432" alt="Screenshot 2026-05-25 003032" src="https://github.com/user-attachments/assets/6c20b010-7845-49b8-a9fe-ef2d4d4f12cb" />
 
 ---
 
