@@ -5,15 +5,17 @@ Provides:
 - KEMTLSSession: HTTP-based OIDC client using an ML-KEM-derived AES-GCM key.
 - KEMTLSTCPSession: OIDC client using the native KEMTLS TCP transport.
 
-IMPORTANT SECURITY STATUS:
-The HTTP handshake below requires signature fields and verifies the signature
-contents. However, this version still reads the verification public key from
-the same HTTP response as the signature. Until that key is pinned/provisioned
-independently, this check does NOT authenticate the server against an active
-man-in-the-middle. Do not treat this as production-ready transport security.
+SECURITY REQUIREMENT:
+The HTTP client requires QUANTUMSHIELD_SERVER_SIG_PK_HEX to be set to the
+server's independently provisioned ML-DSA public key (hex). Obtain this key
+through a trusted out-of-band channel, not from the HTTP handshake response.
+The server must sign with the matching private key. This adapter does not
+configure or persist the server's private key. Do not treat the system as
+production-ready until server key persistence and end-to-end tests are done.
 """
 
 import hashlib
+import hmac
 import json
 import os
 
@@ -121,10 +123,37 @@ class KEMTLSSession:
         if not received_sig_pk or not signature:
             raise RuntimeError("Handshake rejected: empty authentication data")
 
+        # Load the expected server verification key from independently
+        # provisioned client configuration. Never learn the trust anchor from
+        # the same HTTP response that carries the signature.
+        trusted_sig_pk_hex = os.environ.get("QUANTUMSHIELD_SERVER_SIG_PK_HEX", "").strip()
+        if not trusted_sig_pk_hex:
+            raise RuntimeError(
+                "Handshake rejected: QUANTUMSHIELD_SERVER_SIG_PK_HEX is not configured"
+            )
+
+        try:
+            trusted_sig_pk = bytes.fromhex(trusted_sig_pk_hex)
+        except ValueError as exc:
+            raise RuntimeError(
+                "Handshake rejected: trusted server public key is not valid hexadecimal"
+            ) from exc
+
+        if not trusted_sig_pk:
+            raise RuntimeError("Handshake rejected: trusted server public key is empty")
+
+        # The key received from the peer must exactly match the independently
+        # provisioned trust anchor. compare_digest avoids content-dependent
+        # early-exit comparisons.
+        if not hmac.compare_digest(received_sig_pk, trusted_sig_pk):
+            raise RuntimeError(
+                "Handshake rejected: server signing key does not match the trusted key"
+            )
+
         # This transcript must match the server's transcript construction:
         # client public key || server signing public key || KEM ciphertext.
         transcript_hash = hashlib.sha3_256(
-            client_pk + received_sig_pk + ciphertext
+            client_pk + trusted_sig_pk + ciphertext
         ).digest()
 
         verifier = oqs.Signature(SIG_ALG)
@@ -132,16 +161,13 @@ class KEMTLSSession:
             signature_valid = verifier.verify(
                 transcript_hash,
                 signature,
-                received_sig_pk,
+                trusted_sig_pk,
             )
         except Exception as exc:
             raise RuntimeError("Server signature verification failed") from exc
 
         if not signature_valid:
             raise RuntimeError("Handshake rejected: invalid server signature")
-
-        # IMPORTANT: received_sig_pk is still supplied by the HTTP response.
-        # This verifies self-consistency, not the server's independent identity.
 
         # Decapsulate only after the required signature check succeeds.
         try:
@@ -153,8 +179,7 @@ class KEMTLSSession:
         if not isinstance(session_id, str) or not session_id:
             raise RuntimeError("Handshake rejected: missing session ID")
 
-        # The server currently derives its channel key with salt=ciphertext[:32].
-        # Use identical HKDF inputs on the client.
+        # Match the server's current HKDF parameters: salt=ciphertext[:32].
         self.session_id = session_id
         self.channel = KEMTLSChannel(shared_secret, salt=ciphertext[:32])
 
