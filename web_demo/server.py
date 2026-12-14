@@ -26,6 +26,7 @@ import os
 import base64
 import ipaddress
 import tempfile
+import stat
 from functools import wraps
 
 # HKDF for KEM-derived key derivation (RFC 5869 / TLS 1.3 convention)
@@ -103,6 +104,104 @@ def _hkdf_derive_key(shared_secret: bytes, salt: bytes = None, info: bytes = b"k
 # ── OIDC / KEMTLS state ──────────────────────────────────────
 kemtls_engine = KEMTLSEngine()
 token_service = PQTokenService(issuer="https://quantumshield.local")
+
+
+def _load_or_create_handshake_signer():
+    """Load a persistent ML-DSA handshake signing key, or create it once.
+
+    The private key is stored outside the repository by default, with owner-only
+    permissions on POSIX systems. For hosted deployments, set
+    QUANTUMSHIELD_HANDSHAKE_KEY_FILE to a path on a persistent private volume.
+    Never commit this file or expose its contents.
+    """
+    import oqs as _oqs
+
+    default_key_dir = os.path.join(os.path.expanduser("~"), ".quantumshield")
+    default_key_file = os.path.join(
+        default_key_dir, "kemtls_handshake_mldsa_key.json"
+    )
+    configured_key_file = os.environ.get(
+        "QUANTUMSHIELD_HANDSHAKE_KEY_FILE", ""
+    ).strip()
+    key_file = os.path.abspath(
+        os.path.expanduser(configured_key_file or default_key_file)
+    )
+    key_dir = os.path.dirname(key_file)
+    os.makedirs(key_dir, mode=0o700, exist_ok=True)
+
+    def _load_key_file():
+        with open(key_file, "r", encoding="utf-8") as handle:
+            stored = json.load(handle)
+
+        if stored.get("algorithm") != SIG_ALG:
+            raise RuntimeError(
+                "Stored KEMTLS signing key algorithm does not match configured SIG_ALG"
+            )
+
+        try:
+            secret_key = bytes.fromhex(stored["secret_key_hex"])
+            public_key = bytes.fromhex(stored["public_key_hex"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError("Stored KEMTLS signing-key file is invalid") from exc
+
+        if not secret_key or not public_key:
+            raise RuntimeError("Stored KEMTLS signing key is empty")
+
+        signer = _oqs.Signature(SIG_ALG, secret_key=secret_key)
+
+        # Verify the key pair before accepting it. This prevents a mismatched or
+        # corrupted public/private key file from being used by the endpoint.
+        challenge = b"QuantumShield KEMTLS handshake signing-key self-test v1"
+        test_signature = signer.sign(challenge)
+        verifier = _oqs.Signature(SIG_ALG)
+        if not verifier.verify(challenge, test_signature, public_key):
+            raise RuntimeError("Stored KEMTLS ML-DSA key pair failed self-test")
+
+        return signer, public_key
+
+    if os.path.exists(key_file):
+        if os.name != "nt":
+            current_mode = stat.S_IMODE(os.stat(key_file).st_mode)
+            if current_mode & 0o077:
+                os.chmod(key_file, 0o600)
+        return _load_key_file()
+
+    # Create the key only once. Exclusive creation prevents silently replacing
+    # an existing identity key if two server processes start together.
+    signer = _oqs.Signature(SIG_ALG)
+    public_key = signer.generate_keypair()
+    secret_key = signer.export_secret_key()
+    stored = {
+        "algorithm": SIG_ALG,
+        "public_key_hex": public_key.hex(),
+        "secret_key_hex": secret_key.hex(),
+    }
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = None
+    try:
+        fd = os.open(key_file, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = None
+            json.dump(stored, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except FileExistsError:
+        # Another process created the key file first; use that canonical key.
+        return _load_key_file()
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+    return signer, public_key
+
+
+# Dedicated persistent identity key for HTTP-handshake authentication.
+# This is intentionally separate from the token-signing key in PQTokenService.
+_handshake_signer, _handshake_sig_pk = _load_or_create_handshake_signer()
+print(f"[KEMTLS] Persistent handshake signing key loaded ({SIG_ALG}).")
+print(f"[KEMTLS] Provision this public key to trusted clients as ")
+print(f"QUANTUMSHIELD_SERVER_SIG_PK_HEX={_handshake_sig_pk.hex()}")
 
 # Thread safety: all shared dicts are protected by a single RLock.
 # The RLock allows the same thread to re-acquire (re-entrant) if needed.
@@ -1333,97 +1432,114 @@ class SecureOIDCChannel:
 
 @app.route("/kemtls/handshake", methods=["POST"])
 def kemtls_handshake_endpoint():
-    """
-    KEMTLS Handshake — Establishes a fully post-quantum KEMTLS-secured session.
+    """Create an experimental ML-KEM channel authenticated by ML-DSA.
 
-    PATH A (ML-KEM-768, full post-quantum):
-      - Client sends its ML-KEM-768 public key (client_kem_pk).
-      - Server generates an EPHEMERAL ML-KEM-768 keypair per connection
-        (discarded after use → forward secrecy).
-      - Server encapsulates against the client public key → shared secret.
-      - Channel key derived via HKDF-SHA256(shared_secret, salt=ct[:32]).
-      - Server signs SHA3-256(client_pk || sig_pk || kem_ciphertext) with
-        ML-DSA-65 (correct transcript binding per Wiggers 2020 §3).
-
-    PATH B (classical ECDH) has been permanently removed — it used
-    classical public-key crypto (ECDH P-256) and violated the PS requirement.
-    Browser clients must use PATH A via a liboqs-capable proxy or accept
-    that browser-native ML-KEM-768 is not yet supported by Web Crypto API.
+    The client must independently pin/provision the public key printed at
+    server startup via QUANTUMSHIELD_SERVER_SIG_PK_HEX. The key in this response
+    is included for comparison only; it is not itself a trust anchor.
     """
     import oqs as _oqs
 
     req_data = request.get_json(silent=True) or {}
 
-    # Reject any legacy PATH B attempt explicitly.
+    # Reject any legacy classical ECDH path explicitly.
     if req_data.get("client_ecdh_pk"):
         return jsonify({
             "success": False,
             "error": "classical_path_removed",
             "message": (
-                "PATH B (ECDH P-256) has been removed: it used classical crypto "
-                "and violated the PS requirement of no classical public-key dependency. "
-                "Send client_kem_pk (ML-KEM-768 public key hex) to use PATH A."
+                "The classical ECDH path is disabled. Send client_kem_pk "
+                "(ML-KEM public-key hex) to use the post-quantum path."
             ),
         }), 400
 
     client_kem_pk_hex = req_data.get("client_kem_pk")
-    if not client_kem_pk_hex:
+    if not isinstance(client_kem_pk_hex, str) or not client_kem_pk_hex.strip():
         return jsonify({
             "success": False,
             "error": "missing_client_kem_pk",
-            "message": "client_kem_pk (ML-KEM-768 public key hex) is required.",
+            "message": "client_kem_pk (ML-KEM public-key hex) is required.",
         }), 400
 
-    client_pk = bytes.fromhex(client_kem_pk_hex)
+    try:
+        client_pk = bytes.fromhex(client_kem_pk_hex)
+    except ValueError:
+        return jsonify({
+            "success": False,
+            "error": "invalid_client_kem_pk",
+            "message": "client_kem_pk must be valid hexadecimal data.",
+        }), 400
 
-    # ── Ephemeral server KEM keypair (forward secrecy) ──────────────────────────────
-    # A fresh keypair is generated per connection and discarded after use.
-    # Even if a future server key is compromised, past sessions are safe.
-    ephemeral_kem = _oqs.KeyEncapsulation(KEM_ALG)
-    server_kem_pk = ephemeral_kem.generate_keypair()
-    kem_ciphertext, kem_shared_secret = ephemeral_kem.encap_secret(client_pk)
+    if not client_pk:
+        return jsonify({
+            "success": False,
+            "error": "invalid_client_kem_pk",
+            "message": "client_kem_pk cannot be empty.",
+        }), 400
 
-    # ── HKDF key derivation (RFC 5869) ─────────────────────────────────────────────────
-    # Use first 32 bytes of ciphertext as HKDF salt — binds key to this exchange.
-    channel_key = _hkdf_derive_key(
-        kem_shared_secret,
-        salt=kem_ciphertext[:32],
-        info=b"kemtls v1 channel key",
+    try:
+        # Encapsulate to the client's per-session ML-KEM public key.
+        kem_encapsulator = _oqs.KeyEncapsulation(KEM_ALG)
+        kem_ciphertext, kem_shared_secret = kem_encapsulator.encap_secret(client_pk)
+
+        # This salt and info string must exactly match the client adapter.
+        channel_key = _hkdf_derive_key(
+            kem_shared_secret,
+            salt=kem_ciphertext[:32],
+            info=b"kemtls v1 channel key",
+        )
+
+        # Bind the client KEM key, stable server identity key, and ciphertext.
+        transcript_hash = hashlib.sha3_256(
+            client_pk + _handshake_sig_pk + kem_ciphertext
+        ).digest()
+        signature = _handshake_signer.sign(transcript_hash)
+
+        channel = SecureOIDCChannel.__new__(SecureOIDCChannel)
+        channel.key = channel_key
+        channel.aes = AESGCM(channel_key)
+
+        session_id = os.urandom(16).hex()
+        with _state_lock:
+            kemtls_sessions[session_id] = {
+                "channel": channel,
+                "created_at": time.time(),
+            }
+
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        return jsonify({
+            "success": False,
+            "error": "handshake_crypto_failure",
+            "message": "The cryptographic handshake could not be completed.",
+        }), 500
+
+    log_event(
+        "Transport",
+        "ML-KEM channel created and authenticated with persistent ML-DSA key",
+        "PASS",
+        "INFO",
     )
-    channel = SecureOIDCChannel.__new__(SecureOIDCChannel)
-    channel.key = channel_key
-    channel.aes = AESGCM(channel_key)
-
-    session_id = os.urandom(16).hex()
-    with _state_lock:
-        kemtls_sessions[session_id] = {
-            "channel": channel,
-            "created_at": time.time(),
-        }
-
-    # ── Server authentication: correct transcript binding (Wiggers 2020 §3) ────────
-    # transcript = client_pk || server_sig_pk || kem_ciphertext
-    # (previously omitted sig_pk, weakening the binding — now fixed)
-    sig_pk = kemtls_engine.sig_pk
-    transcript_hash = hashlib.sha3_256(client_pk + sig_pk + kem_ciphertext).digest()
-    signature = kemtls_engine._sig.sign(transcript_hash)
-
-    # Run visualisation handshake for dashboard display (uses singleton keys)
-    kemtls_result = kemtls_engine.perform_handshake()
-    safe_result = {k: v for k, v in kemtls_result.items() if k != "_shared_secret"}
-
-    log_event("Transport", "KEMTLS handshake — ephemeral ML-KEM-768 + ML-DSA-65 (PATH A)", "PASS", "INFO")
 
     return jsonify({
         "success": True,
         "session_id": session_id,
         "kem_ciphertext": kem_ciphertext.hex(),
-        "server_kem_pk": server_kem_pk.hex(),
-        "sig_pk_hex": sig_pk.hex(),
+        "sig_pk_hex": _handshake_sig_pk.hex(),
         "signature_hex": signature.hex(),
-        "forward_secrecy": True,
-        "forward_secrecy_note": "Ephemeral KEM keypair generated per connection and discarded after use.",
-        "kemtls": safe_result,
+        "signature_algorithm": SIG_ALG,
+        "kem_algorithm": KEM_ALG,
+        "channel_kdf": "HKDF-SHA256",
+        "channel_salt_hex": kem_ciphertext[:32].hex(),
+        "server_authentication": "ML-DSA signature verified against an independently provisioned client key pin",
+        "experimental": True,
+        "finished_mac_implemented": False,
+        "kemtls": {
+            "protocol": "Experimental ML-KEM-768 + ML-DSA-65 authenticated channel",
+            "real_crypto": True,
+            "finished_mac_implemented": False,
+        },
     })
 
 
