@@ -105,23 +105,45 @@ class KEMTLSSession:
         # Verifying this before decapsulating prevents a MITM from substituting
         # their own ciphertext — the signature binds the server's identity to
         # this specific key exchange.
-        sig_pk_hex = data.get("sig_pk_hex")
-        signature_hex = data.get("signature_hex")
-        if sig_pk_hex and signature_hex:
-            import hashlib as _hashlib
-            transcript = _hashlib.sha3_256(client_pk + ciphertext).digest()
-            verifier = oqs.Signature(SIG_ALG)
-            try:
-                sig_valid = verifier.verify(
-                    transcript,
-                    bytes.fromhex(signature_hex),
-                    bytes.fromhex(sig_pk_hex),
-                )
-            except Exception:
-                sig_valid = False
-            if not sig_valid:
-                raise RuntimeError(
-                    "KEMTLS server authentication FAILED: "
+# Require server authentication fields.
+sig_pk_hex = data.get("sig_pk_hex")
+signature_hex = data.get("signature_hex")
+
+if not isinstance(sig_pk_hex, str) or not sig_pk_hex.strip():
+    raise RuntimeError("Handshake rejected: missing server public key")
+
+if not isinstance(signature_hex, str) or not signature_hex.strip():
+    raise RuntimeError("Handshake rejected: missing server signature")
+
+# Decode authentication fields.
+try:
+    received_sig_pk = bytes.fromhex(sig_pk_hex)
+    signature = bytes.fromhex(signature_hex)
+except ValueError as exc:
+    raise RuntimeError("Handshake rejected: malformed authentication data") from exc
+
+if not received_sig_pk or not signature:
+    raise RuntimeError("Handshake rejected: empty authentication data")
+
+# Verify the transcript.
+# The server includes its signing public key in the transcript.
+transcript = hashlib.sha3_256(
+    client_pk + received_sig_pk + ciphertext
+).digest()
+
+verifier = oqs.Signature(SIG_ALG)
+
+try:
+    sig_valid = verifier.verify(
+        transcript,
+        signature,
+        received_sig_pk
+    )
+except Exception as exc:
+    raise RuntimeError("Server signature verification failed") from exc
+
+if not sig_valid:
+    raise RuntimeError("Handshake rejected: invalid server signature")
                     "ML-DSA-65 signature over (client_pk || kem_ciphertext) is invalid. "
                     "Possible MITM attack — aborting handshake."
                 )
