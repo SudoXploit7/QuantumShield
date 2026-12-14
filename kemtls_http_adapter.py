@@ -144,9 +144,11 @@ except Exception as exc:
 
 if not sig_valid:
     raise RuntimeError("Handshake rejected: invalid server signature")
-                    "ML-DSA-65 signature over (client_pk || kem_ciphertext) is invalid. "
-                    "Possible MITM attack — aborting handshake."
-                )
+"ML-DSA-65 signature over (client_pk || kem_ciphertext) is invalid. "
+
+"Possible MITM attack — aborting handshake."
+
+)
 
         shared_secret = client_kem.decap_secret(ciphertext)
 
