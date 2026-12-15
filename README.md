@@ -236,7 +236,7 @@ Open [http://localhost:9000](http://localhost:9000).
 **1. Install liboqs**
 
 ```bash
-git clone -b 0.10.0 https://github.com/open-quantum-safe/liboqs.git
+git clone -b 0.9.0 https://github.com/open-quantum-safe/liboqs.git
 cd liboqs && mkdir build && cd build
 cmake -DOQS_USE_OPENSSL=OFF -DBUILD_SHARED_LIBS=ON -DCMAKE_INSTALL_PREFIX=/usr/local ..
 make -j$(nproc) && sudo make install

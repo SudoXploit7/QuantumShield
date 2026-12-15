@@ -266,6 +266,16 @@ def main() -> int:
         traceback.print_exc()
         return 1
 
+def test_main_returns_nonzero_when_protocol_check_fails(monkeypatch):
+    def forced_failure():
+        raise AssertionError("forced verification failure")
 
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "test_kemtls_protocol",
+        forced_failure,
+    )
+
+    assert main() == 1
 if __name__ == '__main__':
     raise SystemExit(main())

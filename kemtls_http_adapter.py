@@ -24,7 +24,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from kemtls.handshake import KEM_ALG, SIG_ALG
+from kemtls.handshake import KEM_ALG
+from web_demo.pq_crypto_real import SIG_ALG
 from web_demo.oidc_security import create_pkce_pair
 
 
