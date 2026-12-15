@@ -199,32 +199,56 @@ def benchmark_kemtls_handshake(iterations=1000):
 
 def benchmark_pqtls_emulation(iterations=1000):
     """
-    Emulate PQ-TLS handshake cost for a live side-by-side comparison with KEMTLS.
+    Emulate PQ-TLS handshake cost for a side-by-side comparison with KEMTLS.
 
-    PQ-TLS (Kyber768+Dilithium3 in TLS 1.3) requires an extra round-trip for the
-    Certificate + CertificateVerify messages AFTER the key exchange, whereas KEMTLS
-    folds authentication INTO the KEM step, eliminating that RTT.
+    PQ-TLS is modelled as the measured KEMTLS baseline plus one additional
+    ML-DSA signing and verification operation over a certificate transcript.
+    The certificate signing key is generated once before the timed iterations,
+    as a deployed certificate key would already exist before a handshake.
 
-    Emulation model (per Wiggers 2020, IACR 2020/534 §4):
-      PQ-TLS cost ≈ KEMTLS cost + extra Sign(cert_hash) + extra Verify(cert_hash)
+    IMPORTANT: This is a model, not a live PQ-TLS implementation or a complete
+    TLS 1.3 benchmark. The measured additional operation excludes key generation.
     """
+    if not isinstance(iterations, int) or isinstance(iterations, bool) or iterations < 1:
+        raise ValueError("iterations must be a positive integer")
+
     WARMUP = 20
     kemtls_times = []
     pqtls_times = []
     extra_rtt_times = []
-    cert_transcript = hashlib.sha3_256(b"pqtls-cert-transcript-binding-test").digest()
+    cert_transcript = hashlib.sha3_256(
+        b"pqtls-cert-transcript-binding-test"
+    ).digest()
 
-    # Warmup — discard to avoid cold-start bias
+    # Generate the certificate signing key ONCE, outside every timed region.
+    # This models a certificate key that already exists before a handshake.
+    cert_keygen_start = time.perf_counter()
+    cert_sig_obj = oqs.Signature(SIG_ALG)
+    cert_sig_pk = cert_sig_obj.generate_keypair()
+    cert_keygen_ms = (time.perf_counter() - cert_keygen_start) * 1000
+    cert_verifier = oqs.Signature(SIG_ALG)
+
+    # Warm up the additional Sign+Verify operations outside the timed samples.
     for _ in range(WARMUP):
-        _kem = oqs.KeyEncapsulation(KEM_ALG)
-        _pk = _kem.generate_keypair()
-        _sig = oqs.Signature(SIG_ALG)
-        _sig.generate_keypair()
-        _ct, _ = oqs.KeyEncapsulation(KEM_ALG).encap_secret(_pk)
-        _kem.decap_secret(_ct)
+        warmup_signature = cert_sig_obj.sign(cert_transcript)
+        warmup_valid = cert_verifier.verify(
+            cert_transcript, warmup_signature, cert_sig_pk
+        )
+        if not warmup_valid:
+            raise RuntimeError("PQ-TLS benchmark warmup signature verification failed")
+
+    # Warm up the KEM operations; these samples are discarded.
+    for _ in range(WARMUP):
+        warmup_kem = oqs.KeyEncapsulation(KEM_ALG)
+        warmup_pk = warmup_kem.generate_keypair()
+        warmup_client = oqs.KeyEncapsulation(KEM_ALG)
+        warmup_ct, warmup_ss_client = warmup_client.encap_secret(warmup_pk)
+        warmup_ss_server = warmup_kem.decap_secret(warmup_ct)
+        if warmup_ss_client != warmup_ss_server:
+            raise RuntimeError("KEM benchmark warmup shared-secret mismatch")
 
     for _ in range(iterations):
-        # Full KEMTLS handshake
+        # Measure the existing KEMTLS baseline.
         hs_start = time.perf_counter()
         kem = oqs.KeyEncapsulation(KEM_ALG)
         kem_pk = kem.generate_keypair()
@@ -237,46 +261,68 @@ def benchmark_pqtls_emulation(iterations=1000):
         transcript_hash = hashlib.sha3_256(transcript).digest()
         signature = sig.sign(transcript_hash)
         verifier = oqs.Signature(SIG_ALG)
-        verifier.verify(transcript_hash, signature, sig_pk)
+        signature_valid = verifier.verify(transcript_hash, signature, sig_pk)
         kemtls_time = (time.perf_counter() - hs_start) * 1000
         kemtls_times.append(kemtls_time)
 
-        # Extra RTT cost PQ-TLS would add (Certificate + CertificateVerify)
+        if ss_client != ss_server:
+            raise RuntimeError("KEMTLS benchmark shared-secret mismatch")
+        if not signature_valid:
+            raise RuntimeError("KEMTLS benchmark signature verification failed")
+
+        # Measure ONLY one certificate Sign + Verify pair.
+        # Signer, verifier and certificate key were prepared before this timer.
         extra_start = time.perf_counter()
-        cert_sig_obj = oqs.Signature(SIG_ALG)
-        cert_sig_pk = cert_sig_obj.generate_keypair()
-        cert_sig = cert_sig_obj.sign(cert_transcript)
-        cert_verifier = oqs.Signature(SIG_ALG)
-        cert_verifier.verify(cert_transcript, cert_sig, cert_sig_pk)
+        cert_signature = cert_sig_obj.sign(cert_transcript)
+        cert_signature_valid = cert_verifier.verify(
+            cert_transcript, cert_signature, cert_sig_pk
+        )
         extra_rtt = (time.perf_counter() - extra_start) * 1000
+
+        if not cert_signature_valid:
+            raise RuntimeError("PQ-TLS emulation certificate signature verification failed")
+
         extra_rtt_times.append(extra_rtt)
         pqtls_times.append(kemtls_time + extra_rtt)
-
-        assert ss_client == ss_server
 
     return {
         "iterations": iterations,
         "description": (
-            "PQ-TLS emulated as KEMTLS + extra CertificateVerify RTT "
-            "(Sign+Verify of cert transcript hash) per Wiggers 2020 §4"
+            "PQ-TLS model = measured KEMTLS baseline + one additional ML-DSA "
+            "Sign+Verify pair; certificate signing key generation is excluded "
+            "from the timed per-handshake overhead"
         ),
         "methodology_disclaimer": (
-            "⚠ IMPORTANT: There is NO live PQ-TLS implementation in this project. "
-            "PQ-TLS figures are MODELLED, not measured. The emulation adds the cost of one "
-            "extra ML-DSA-65 Sign+Verify round (the CertificateVerify message that PQ-TLS "
-            "requires but KEMTLS eliminates) on top of a real KEMTLS measurement. "
-            "Reference numbers from Schardong et al. (IEEE/ACM 2023) are cited for context. "
-            "All KEMTLS numbers ARE measured from real liboqs operations."
+            "IMPORTANT: This project does not contain a live PQ-TLS implementation. "
+            "PQ-TLS figures are MODELLED, not measured as a complete protocol. "
+            "The model adds one ML-DSA Sign+Verify pair to the measured KEMTLS "
+            "baseline. The certificate signing key is generated once before the "
+            "timed iterations; key generation, signer/verifier construction and "
+            "warmup are excluded from the per-handshake extra Sign+Verify timing. "
+            "All KEMTLS baseline timings are measured from liboqs operations."
         ),
         "kemtls": _stats(kemtls_times),
         "pqtls_emulated": _stats(pqtls_times),
-        "pqtls_measurement_type": "MODELLED (not measured) — emulated as KEMTLS + extra CertVerify RTT",
+        "pqtls_measurement_type": (
+            "MODELLED (not a live PQ-TLS measurement) — KEMTLS baseline plus "
+            "one additional Sign+Verify pair"
+        ),
         "extra_rtt_overhead": _stats(extra_rtt_times),
+        "extra_operation_counts_per_iteration": {
+            "sign": 1,
+            "verify": 1,
+            "signing_key_generation": 0,
+            "signer_verifier_construction": 0,
+        },
+        "certificate_signing_key_setup": {
+            "key_generation_count_before_timed_iterations": 1,
+            "setup_duration_ms": round(cert_keygen_ms, 4),
+            "included_in_extra_rtt_overhead": False,
+        },
         "kemtls_advantage_ms": round(
-            sum(pqtls_times) / len(pqtls_times) - sum(kemtls_times) / len(kemtls_times), 4
+            statistics.mean(pqtls_times) - statistics.mean(kemtls_times), 4
         ),
     }
-
 
 def benchmark_token_ops(iterations=1000):
     """Benchmark JWT token generation and verification with real PQ signatures."""
@@ -343,7 +389,7 @@ def generate_report():
     print(f"      Mean token gen:    {token_results['token_generation']['mean_ms']:.3f} ms")
     print(f"      Mean token verify: {token_results['token_verification']['mean_ms']:.3f} ms")
 
-    print("[5/5] Benchmarking KEMTLS vs PQ-TLS (live comparison)...")
+    print("[5/5] Benchmarking KEMTLS vs PQ-TLS (modelled comparison)...")
     comparison_results = benchmark_pqtls_emulation(iterations=1000)
     print(f"      KEMTLS mean:        {comparison_results['kemtls']['mean_ms']:.3f} ms")
     print(f"      PQ-TLS emulated:    {comparison_results['pqtls_emulated']['mean_ms']:.3f} ms")
@@ -357,7 +403,7 @@ def generate_report():
             "kem_algorithm": KEM_ALG,
             "sig_algorithm": SIG_ALG,
             "liboqs_version": "0.15.0",
-            "note": "All measurements use REAL liboqs operations, NOT simulated.",
+            "note": "Primitive and KEMTLS timings use liboqs operations; PQ-TLS is a model, not a live protocol benchmark.",
         },
         "kem_benchmark": kem_results,
         "signature_benchmark": sig_results,
@@ -368,10 +414,10 @@ def generate_report():
             "reference": "Schardong et al., Post-Quantum OpenID Connect, IEEE/ACM 2023; "
                          "Wiggers, KEMTLS (IACR 2020/534)",
             "literature_note": "PQ-TLS (Kyber768+Dilithium3) handshake reported ~4-12ms in literature.",
-            "live_measurement": (
-                f"LIVE: KEMTLS={comparison_results['kemtls']['mean_ms']:.3f}ms, "
+            "modelled_comparison": (
+                f"MODEL: KEMTLS={comparison_results['kemtls']['mean_ms']:.3f}ms, "
                 f"PQ-TLS(emulated)={comparison_results['pqtls_emulated']['mean_ms']:.3f}ms, "
-                f"KEMTLS saves {comparison_results['kemtls_advantage_ms']:.3f}ms per handshake"
+                f"modelled difference={comparison_results['kemtls_advantage_ms']:.3f}ms per handshake"
             ),
         },
     }
@@ -415,9 +461,9 @@ def generate_report():
     print(f"{'Token Verification':<30} {token_results['token_verification']['mean_ms']:<12.3f} {token_results['token_verification']['stdev_ms']:<12.4f} {token_results['token_verification']['count']}")
     print("=" * 70)
 
-    # ── Live KEMTLS vs PQ-TLS comparison table ────────────────────────────
+    # ── Modelled KEMTLS vs PQ-TLS comparison table ───────────────────────
     print("\n" + "=" * 70)
-    print("KEMTLS vs PQ-TLS (EMULATED) — LIVE SIDE-BY-SIDE COMPARISON")
+    print("KEMTLS vs PQ-TLS (EMULATED) — MODELLED COMPARISON")
     print("=" * 70)
     print(f"  Method:   {comparison_results['description']}")
     print(f"  Iterations: {comparison_results['iterations']}")
@@ -429,9 +475,7 @@ def generate_report():
     print(f"  {'KEMTLS (this project)':<28} {k['mean_ms']:<12.3f} {k['median_ms']:<14.3f} {k['stdev_ms']:.4f}")
     print(f"  {'PQ-TLS (emulated)':<28} {p['mean_ms']:<12.3f} {p['median_ms']:<14.3f} {p['stdev_ms']:.4f}")
     print()
-    print(f"  ► KEMTLS saves {comparison_results['kemtls_advantage_ms']:.3f} ms per handshake "
-          f"({100 * comparison_results['kemtls_advantage_ms'] / p['mean_ms']:.1f}% faster) "
-          f"by eliminating the TLS certificate RTT.")
+    print(f"  ► Modelled additional Sign+Verify overhead: {comparison_results['kemtls_advantage_ms']:.3f} ms per handshake")
     print("=" * 70)
 
     return report
