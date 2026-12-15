@@ -248,45 +248,64 @@ _NONCE_TTL = 600       # 10 minutes — matches auth code lifetime
 
 OIDC_ISSUER = "https://quantumshield.local"
 
-# Passwords are stored as PBKDF2-HMAC-SHA256 hashes (salt:hash hex).
-# Generated via _hash_password() at module load. Verified with
-# hmac.compare_digest for constant-time comparison.
+# Passwords are never hard-coded. Configure accounts using environment variables:
+#   QUANTUMSHIELD_ADMIN_PASSWORD (required to enable the admin account)
+#   QUANTUMSHIELD_ALICE_PASSWORD / QUANTUMSHIELD_BOB_PASSWORD (optional demo accounts)
+# Every configured password must contain at least 12 characters. The old public
+# demo passwords (quantum123, alice123, bob123) are deliberately not accepted.
 def _hash_password(plaintext: str) -> str:
     salt = os.urandom(16)
-    dk = hashlib.pbkdf2_hmac("sha256", plaintext.encode(), salt, 100_000)
+    dk = hashlib.pbkdf2_hmac("sha256", plaintext.encode("utf-8"), salt, 100_000)
     return salt.hex() + ":" + dk.hex()
+
 
 def _verify_password(plaintext: str, stored: str) -> bool:
     try:
+        if not isinstance(plaintext, str) or not isinstance(stored, str):
+            return False
         salt_hex, dk_hex = stored.split(":", 1)
         salt = bytes.fromhex(salt_hex)
-        dk_expected = bytes.fromhex(dk_hex)
-        dk_actual = hashlib.pbkdf2_hmac("sha256", plaintext.encode(), salt, 100_000)
-        return hmac.compare_digest(dk_actual, dk_expected)
-    except Exception:
+        expected = bytes.fromhex(dk_hex)
+        actual = hashlib.pbkdf2_hmac("sha256", plaintext.encode("utf-8"), salt, 100_000)
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
         return False
 
-OIDC_CLIENTS = {
-    "quantumshield-dashboard": True,
-    "tcp_client": True,
-    "tcp_test_client": True,
-    "browser_tcp_bridge": True
-}
 
-OIDC_USERS = {
-    "admin": {
-        "password_hash": _hash_password("quantum123"),
-        "name": "Admin", "email": "admin@quantumshield.local"
-    },
-    "alice": {
-        "password_hash": _hash_password("alice123"),
-        "name": "Alice", "email": "alice@quantumshield.local"
-    },
-    "bob": {
-        "password_hash": _hash_password("bob123"),
-        "name": "Bob",   "email": "bob@quantumshield.local"
-    },
-}
+def _build_configured_oidc_users() -> dict:
+    account_specs = (
+        ("admin", "QUANTUMSHIELD_ADMIN_PASSWORD", "Admin", "admin@quantumshield.local"),
+        ("alice", "QUANTUMSHIELD_ALICE_PASSWORD", "Alice", "alice@quantumshield.local"),
+        ("bob", "QUANTUMSHIELD_BOB_PASSWORD", "Bob", "bob@quantumshield.local"),
+    )
+    users = {}
+    rejected_defaults = {"quantum123", "alice123", "bob123"}
+
+    for username, env_name, display_name, email in account_specs:
+        password = os.environ.get(env_name)
+        if password is None or password == "":
+            continue
+        if len(password) < 12:
+            raise RuntimeError(
+                f"{env_name} must contain at least 12 characters; account {username!r} was not created"
+            )
+        if password.lower() in rejected_defaults:
+            raise RuntimeError(f"{env_name} uses a known demo password and is not allowed")
+        users[username] = {
+            "password_hash": _hash_password(password),
+            "name": display_name,
+            "email": email,
+        }
+
+    return users
+
+
+OIDC_USERS = _build_configured_oidc_users()
+if not OIDC_USERS:
+    print(
+        "[AUTH] WARNING: no OIDC users are configured. Login is disabled until "
+        "QUANTUMSHIELD_ADMIN_PASSWORD or another account password is set."
+    )
 
 # Registered OIDC clients (OIDC Core 1.0 §3.1.2.1 client registration).
 # Maps client_id → set of allowed redirect_uris.
@@ -2072,119 +2091,146 @@ def api_test_tcp_kemtls():
 
 @app.route("/api/kemtls-tcp-login", methods=["POST"])
 def api_kemtls_tcp_login():
-    """
-    Called by the browser's /kemtls-login page when the user clicks Login.
-    This routes the login through the REAL standalone KEMTLSTCPClient
-    to achieve genuine ML-KEM-768 encapsulation over a raw TCP socket,
-    exchanging OIDC credentials, and returning a valid ID token.
-    """
-    try:
-        data = request.json or {}
-        
-        # ── Browser-Side Encryption Support (Image 3 style) ──────
-        # If the browser sends 'encrypted_credentials', we decrypt them locally 
-        # using a key derived from a browser-server handshake.
-        if "encrypted_credentials" in data:
-            pk_nonce     = data.get("pk_nonce")
-            enc_creds    = data.get("encrypted_credentials")
-            session_id   = data.get("session_id")
-            
-            # 1. Resolve the session channel
-            with _state_lock:
-                # Try session_id first, then fallback to pk_nonce (Round 2 logic)
-                sess_info = kemtls_sessions.get(session_id or f"__kem_pk_{pk_nonce}")
-            
-            if not sess_info or "channel" not in sess_info:
-                # Fallback: if we only have the raw shared secret part, derive channel now
-                if sess_info and "shared_secret" in sess_info:
-                    channel = SecureOIDCChannel.__new__(SecureOIDCChannel)
-                    channel.key = _hkdf_derive_key(sess_info["shared_secret"], info=b"kemtls v1 browser channel key")
-                    channel.aes = _AESGCM_IMPORT(channel.key)
-                else:
-                    return jsonify({"success": False, "error": "invalid_session", "message": "Browser KEMTLS session expired. Please refresh."}), 400
-            else:
-                channel = sess_info["channel"]
+    """Authenticate a browser login only from a one-time encrypted credential envelope.
 
-            # 2. Decrypt
-            try:
-                decrypted = channel.decrypt(bytes.fromhex(enc_creds))
-                creds = json.loads(decrypted.decode())
-                username = creds.get("username")
-                password = creds.get("password")
-            except Exception as e:
-                return jsonify({"success": False, "error": "decryption_failed", "message": f"Browser decryption failed: {e}"}), 400
-        else:
-            # Standard/Legacy Plaintext path
-            username = data.get("username", "admin")
-            password = data.get("password", "quantum123")
-            
-        import sys, os
+    Plaintext username/password submissions and implicit demo credentials are rejected.
+    The browser handshake's session is consumed atomically to prevent replay.
+    """
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": "invalid_request",
+                        "message": "A JSON object is required"}), 400
+
+    # Do not accept the old plaintext login path under any circumstances.
+    if "username" in data or "password" in data:
+        return jsonify({"success": False, "error": "plaintext_credentials_disabled",
+                        "message": "Credentials must be sent inside encrypted_credentials"}), 400
+
+    session_id = data.get("session_id")
+    encrypted_credentials_hex = data.get("encrypted_credentials")
+    if not isinstance(session_id, str) or not session_id or len(session_id) > 128:
+        return jsonify({"success": False, "error": "invalid_session",
+                        "message": "A valid browser handshake session_id is required"}), 400
+    if not isinstance(encrypted_credentials_hex, str) or not encrypted_credentials_hex:
+        return jsonify({"success": False, "error": "missing_encrypted_credentials",
+                        "message": "encrypted_credentials is required"}), 400
+    if len(encrypted_credentials_hex) > 131072:
+        return jsonify({"success": False, "error": "payload_too_large",
+                        "message": "Encrypted credential payload is too large"}), 413
+
+    # Consume the browser session exactly once; do not use the old pk_nonce or
+    # raw shared-secret fallback paths.
+    with _state_lock:
+        session_info = kemtls_sessions.pop(session_id, None)
+
+    if not isinstance(session_info, dict) or "channel" not in session_info:
+        return jsonify({"success": False, "error": "invalid_session",
+                        "message": "Browser handshake session is missing, expired, or already used"}), 401
+
+    created_at = session_info.get("created_at", 0)
+    if not isinstance(created_at, (int, float)) or time.time() - created_at > 300:
+        return jsonify({"success": False, "error": "session_expired",
+                        "message": "Browser handshake session expired; restart login"}), 401
+
+    try:
+        encrypted_credentials = bytes.fromhex(encrypted_credentials_hex)
+        if len(encrypted_credentials) < 28:
+            raise ValueError("Encrypted credentials are too short")
+        decrypted = session_info["channel"].decrypt(encrypted_credentials)
+        credentials = json.loads(decrypted.decode("utf-8"))
+        if not isinstance(credentials, dict):
+            raise ValueError("Credential payload must be a JSON object")
+        username = credentials.get("username")
+        password = credentials.get("password")
+    except Exception:
+        log_event("Browser-TCP-Login", "Encrypted credential decryption/validation failed", "FAIL", "HIGH")
+        return jsonify({"success": False, "error": "decryption_failed",
+                        "message": "Encrypted credentials could not be validated"}), 400
+
+    if (
+        not isinstance(username, str) or not username.strip()
+        or not isinstance(password, str) or not password
+    ):
+        return jsonify({"success": False, "error": "missing_credentials",
+                        "message": "Username and password are required inside the encrypted payload"}), 400
+
+    username = username.strip()
+    if username not in OIDC_USERS:
+        log_event("Browser-TCP-Login", f"Login rejected for unconfigured account '{username}'", "FAIL", "HIGH")
+        return jsonify({"success": False, "error": "invalid_credentials",
+                        "message": "Invalid username or password"}), 401
+
+    client = None
+    try:
+        import sys
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from kemtls_client_tcp import KEMTLSTCPClient
 
-        log_event("Browser-TCP-Login", f"Browser POST /api/kemtls-tcp-login for '{username}' (Encrypted: {'encrypted_credentials' in data})", "INFO", "INFO")
+        log_event("Browser-TCP-Login", f"Encrypted browser TCP login requested for '{username}'", "INFO", "INFO")
 
-
-
-        # 1. Ensure standalone server is running and connect to it (port 9999)
+        # Start (or reuse) the application-managed TCP bridge on port 19999.
         _get_tcp_server()
-        client = KEMTLSTCPClient(server_host='127.0.0.1', server_port=9999)
+        client = KEMTLSTCPClient(server_host="127.0.0.1", server_port=19999)
         try:
             client.connect()
         except ConnectionRefusedError:
-            return jsonify({
-                "success": False, 
-                "error": "connection_refused", 
-                "message": "The standalone TCP KEMTLS Server (kemtls_server_tcp.py) is not running on port 9999. Please start it first!"
-            }), 503
+            return jsonify({"success": False, "error": "connection_refused",
+                            "message": "The TCP KEMTLS server is unavailable"}), 503
 
-        # 2. Authorize
-        auth_resp = client.authorize(username=username, password=password, client_id='browser_tcp_bridge')
-        if auth_resp.get('status') != 'success':
-            client.close()
-            return jsonify({"success": False, "error": "auth_failed", "message": auth_resp.get('message', 'Invalid credentials')}), 401
+        auth_response = client.authorize(
+            username=username,
+            password=password,
+            client_id="browser_tcp_bridge",
+        )
+        if auth_response.get("status") != "success" or not auth_response.get("auth_code"):
+            log_event("Browser-TCP-Login", f"Authentication failed for '{username}'", "FAIL", "HIGH")
+            return jsonify({"success": False, "error": "auth_failed",
+                            "message": "Invalid username or password"}), 401
 
-        # 3. Get JWT Token
-        token_resp = client.get_token(auth_code=auth_resp['auth_code'], username=username, client_id='browser_tcp_bridge')
-        client.close()
+        token_response = client.get_token(
+            auth_code=auth_response["auth_code"],
+            client_id="browser_tcp_bridge",
+        )
+        if token_response.get("status") != "success" or not token_response.get("id_token"):
+            log_event("Browser-TCP-Login", f"Token exchange failed for '{username}'", "FAIL", "HIGH")
+            return jsonify({"success": False, "error": "token_failed",
+                            "message": "Authorization-code exchange failed"}), 401
 
-        if token_resp.get('status') != 'success':
-            return jsonify({"success": False, "error": "token_failed", "message": "Failed to get OIDC token"}), 401
-            
-        id_token = token_resp['id_token']
-        sig_pk_hex = token_resp.get('sig_pk_hex', '')
-
-        # 4. We COULD call /kemtls/redeem-tcp-token here via requests, 
-        # but since we are ALREADY in the Flask process, we can just 
-        # set the session right now directly.
+        # The token endpoint validates and consumes the one-time authorization code.
+        # Only create the browser session after that exchange succeeded.
         from web_demo.pq_crypto_real import SIG_ALG
-        import time
-
         flask_session.clear()
         flask_session.update({
-            "user":          username,
-            "username":      username,
+            "user": username,
+            "username": username,
             "authenticated": True,
-            "login_time":    time.time(),
+            "login_time": time.time(),
             "last_activity": time.time(),
-            "login_method":  "kemtls_tcp_bridge",  # Note it's the TCP bridge
+            "login_method": "kemtls_tcp_bridge",
         })
         flask_session.permanent = True
-        flask_session.modified  = True
-        
-        log_event("Browser-TCP-Login", f"User '{username}' authenticated via TCP KEMTLS Bridge. Session created.", "PASS", "INFO")
+        flask_session.modified = True
 
+        log_event("Browser-TCP-Login", f"User '{username}' authenticated via TCP KEMTLS bridge", "PASS", "INFO")
         return jsonify({
             "success": True,
-            "id_token": id_token,
+            "id_token": token_response["id_token"],
             "sig_algorithm": SIG_ALG,
             "message": "Login successful via TCP KEMTLS",
-            "redirect": "/dashboard"
+            "redirect": "/dashboard",
         })
 
-    except Exception as e:
-        log_event("Browser-TCP-Login", f"TCP KEMTLS login failed: {e}", "FAIL", "ERROR")
-        return jsonify({"success": False, "error": str(e)}), 500
+    except Exception as exc:
+        app.logger.exception("Browser TCP KEMTLS login failed")
+        log_event("Browser-TCP-Login", "TCP KEMTLS login failed", "FAIL", "ERROR")
+        return jsonify({"success": False, "error": "login_failed",
+                        "message": "TCP KEMTLS login could not be completed"}), 500
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                app.logger.exception("Failed to close TCP KEMTLS client")
 
 
 def _handle_kemtls_oidc(oidc_request, session_id):
