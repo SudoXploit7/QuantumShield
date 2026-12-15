@@ -1,14 +1,14 @@
 """
-OIDC Client Demo — Full Authorization Code Flow over KEMTLS
+OIDC Client Demo — Experimental encrypted authorization-code flow
 
-Demonstrates the complete OIDC authentication flow:
-  1. KEMTLS handshake (ML-KEM-768 + ML-DSA-65)
+Demonstrates the project's experimental encrypted OIDC flow:
+  1. ML-KEM channel setup with an independently pinned ML-DSA server key
   2. Authorization request → authorization code
   3. Token exchange → ID Token + Access Token (ML-DSA-65 signed)
   4. ID Token verification
   5. UserInfo request
 
-All communication encrypted via KEMTLS channel (AES-256-GCM).
+OIDC requests in this adapter are encrypted with AES-256-GCM; this is not a standards-compliant TLS replacement.
 
 Usage:
     python -m oidc_client.client
@@ -27,8 +27,8 @@ from kemtls_http_adapter import KEMTLSSession
 
 def run_oidc_client_demo(
     base_url: str = "http://localhost:9000",
-    username: str = "admin",
-    password: str = "quantum123",
+    username: str | None = None,
+    password: str | None = None,
 ) -> dict:
     """
     Execute the full OIDC Authorization Code flow over KEMTLS.
@@ -41,6 +41,14 @@ def run_oidc_client_demo(
         "timings": {},
         "total_ms": 0,
     }
+
+    username = (username if username is not None else os.environ.get("QUANTUMSHIELD_DEMO_USERNAME", "")).strip()
+    password = password if password is not None else os.environ.get("QUANTUMSHIELD_DEMO_PASSWORD", "")
+    if not username or not password:
+        raise RuntimeError(
+            "Set QUANTUMSHIELD_DEMO_USERNAME and QUANTUMSHIELD_DEMO_PASSWORD; "
+            "the demo has no built-in credentials."
+        )
 
     session = KEMTLSSession(base_url)
     flow_start = time.perf_counter()
@@ -72,7 +80,7 @@ def run_oidc_client_demo(
         auth_result = session.authorize(
             username=username,
             password=password,
-            client_id="oidc-client-demo",
+            client_id="quantumshield-client",
             state="demo_state_42",
         )
         dt = (time.perf_counter() - t0) * 1000
@@ -102,7 +110,7 @@ def run_oidc_client_demo(
         t0 = time.perf_counter()
         token_result = session.exchange_token(
             auth_code=auth_code,
-            client_id="oidc-client-demo",
+            client_id="quantumshield-client",
         )
         dt = (time.perf_counter() - t0) * 1000
         results["timings"]["token_exchange"] = round(dt, 3)

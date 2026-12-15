@@ -1,13 +1,14 @@
-#!/usr/bin/env python3
 """
-KEMTLS Server - Raw TCP Implementation (Security-Hardened)
-NO TLS - Pure KEMTLS transport layer (Signature-less)
+Experimental pinned-key ML-KEM TCP channel and OIDC relay.
 
-Implements the KEMTLS protocol from:
-  Wiggers, T. (2020). "KEMTLS: Post-Quantum TLS without Signatures."
-  IACR ePrint 2020/534. https://eprint.iacr.org/2020/534
+This project-specific protocol uses an out-of-band pinned long-term ML-KEM
+server public key, KEM-derived AES-256-GCM channel keys, and transcript-bound
+Finished MAC messages. The client key pin is the identity trust anchor. The
+implementation is not a standards-compliant KEMTLS/TLS implementation, has
+not received an independent cryptographic protocol review, and does not
+provide forward secrecy with its current static server KEM identity.
 
-Authentication is implicit via KEM decapsulation — no signature needed (Wiggers 2020).
+Keep standard HTTPS/TLS enabled for public web traffic.
 """
 
 import socket
@@ -54,7 +55,7 @@ def _check_and_consume_nonce(nonce_hex: str) -> bool:
 
 class KEMTLSTCPServer:
     """
-    Security-hardened KEMTLS TCP server (Signature-less).
+    Experimental pinned-key ML-KEM TCP server; not a standards-compliant TLS replacement.
     """
 
     def __init__(self, host='0.0.0.0', port=9999):
@@ -85,37 +86,16 @@ class KEMTLSTCPServer:
         print(f"[KEMTLS TCP] Public-key fingerprint (SHA-256): {self.handshake.fingerprint}")
 
     def _inject_internal_proxy_headers(self, http_request: bytes) -> bytes:
-        """Add server-controlled headers before forwarding to local Flask.
+        """Strictly validate an OIDC request and add private loopback headers."""
+        from web_demo.http_proxy_policy import build_authenticated_loopback_request
 
-        Any X-KEMTLS-Session or X-KEMTLS-Proxy-Token fields supplied by the
-        remote TCP client are removed first. Only this server process may add
-        the trusted proxy token used by Flask's OIDC route guard.
-        """
         token = os.environ.get("QUANTUMSHIELD_INTERNAL_PROXY_TOKEN", "").strip()
-        if len(token) < 32:
-            raise RuntimeError("Internal proxy token is not configured")
-
-        if not isinstance(http_request, bytes) or b"\r\n\r\n" not in http_request:
-            raise ValueError("Malformed HTTP request from KEMTLS client")
-
-        header_block, body = http_request.split(b"\r\n\r\n", 1)
-        lines = header_block.split(b"\r\n")
-        if not lines or not lines[0]:
-            raise ValueError("HTTP request line is missing")
-
-        reserved = {b"x-kemtls-session", b"x-kemtls-proxy-token"}
-        safe_lines = [lines[0]]
-        for line in lines[1:]:
-            if not line:
-                continue
-            header_name = line.split(b":", 1)[0].strip().lower()
-            if header_name in reserved:
-                continue
-            safe_lines.append(line)
-
-        safe_lines.append(b"X-KEMTLS-Session: true")
-        safe_lines.append(b"X-KEMTLS-Proxy-Token: " + token.encode("ascii"))
-        return b"\r\n".join(safe_lines) + b"\r\n\r\n" + body
+        backend_port = int(os.environ.get("PORT", 9000))
+        return build_authenticated_loopback_request(
+            http_request,
+            proxy_token=token,
+            backend_port=backend_port,
+        )
 
     @staticmethod
     def _recv_exact(conn, size):
@@ -204,7 +184,7 @@ class KEMTLSTCPServer:
         nonce_binding = (server_nonce + client_nonce).encode()
         transcript = kem_pk + ciphertext + nonce_binding
 
-        # STEP 5: Check for CLIENT_AUTH_KEY — KEMTLS-PDK mutual authentication
+        # STEP 5: Check for CLIENT_AUTH_KEY — optional two-way key-confirmation extension (not client identity authentication)
         client_auth_msg = self._recv_message(conn)
         if not client_auth_msg:
             raise ConnectionError("Client disconnected before authentication mode selection")
@@ -242,7 +222,7 @@ class KEMTLSTCPServer:
             raise ValueError("Expected CLIENT_AUTH_KEY or CLIENT_AUTH_SKIP")
 
         # STEP 7: Finished — channel-binding MAC (Wiggers §3.2)
-        # Authentication is implicit via decapsulation — verified by the client receiving this MAC.
+        # The Finished MAC confirms possession of the shared KEM secret for this session; the out-of-band key pin identifies the configured server key.
         finished_mac = hmac.new(
             channel_key,
             b"server finished" + hashlib.sha3_256(transcript).digest(),
@@ -253,7 +233,7 @@ class KEMTLSTCPServer:
             'type': 'FINISHED',
             'mac':  finished_mac,
             'client_key_confirmation': client_key_confirmation,
-            'note': 'Server identity is authenticated by the independently pinned KEM public key and Finished MAC.',
+            'note': 'Experimental key confirmation only; the pinned server key is the identity trust anchor.',
         })
         print("[7/7] Sent server Finished MAC")
 
@@ -326,22 +306,33 @@ class KEMTLSTCPServer:
                 print(f"[SERVER] Refusing untrusted/malformed HTTP relay request: {e}")
                 break
 
+            flask_sock = None
             try:
                 flask_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 flask_sock.settimeout(30)
                 backend_port = int(os.environ.get("PORT", 9000))
                 flask_sock.connect(("127.0.0.1", backend_port))
                 flask_sock.sendall(http_request)
+                # The policy rewrites every forwarded request to Connection: close,
+                # so EOF marks the end of exactly one HTTP response.
                 while True:
                     chunk = flask_sock.recv(4096)
-                    if not chunk: break
+                    if not chunk:
+                        break
                     encrypted_chunk = channel.encrypt(chunk)
-                    self._send_message(conn, {'type': 'ENCRYPTED_DATA', 'data': encrypted_chunk.hex()})
+                    self._send_message(conn, {
+                        'type': 'ENCRYPTED_DATA',
+                        'data': encrypted_chunk.hex(),
+                    })
             except Exception as e:
                 print(f"[SERVER] Flask relay error: {e}")
+                break
             finally:
-                try: flask_sock.close()
-                except: pass
+                if flask_sock is not None:
+                    try:
+                        flask_sock.close()
+                    except OSError:
+                        pass
 
             try:
                 self._send_message(conn, {'type': 'CLOSE', 'reason': 'response_complete'})
@@ -357,7 +348,7 @@ class KEMTLSTCPServer:
         sock.listen(5)
 
         print("\n" + "="*70)
-        print("KEMTLS SERVER — SIGNATURE-LESS HANDSHAKE (Wiggers 2020)")
+        print("QUANTUMSHIELD EXPERIMENTAL PINNED-KEY TCP KEM PROTOTYPE")
         print("="*70)
         print(f"  Listen          : {self.host}:{self.port}")
         print(f"  KEM Identity    : {KEM_ALG}")

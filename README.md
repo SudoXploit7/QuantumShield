@@ -1,16 +1,20 @@
 # QuantumShield
 
-**Post-Quantum Secure OpenID Connect over KEMTLS**
+**Experimental Post-Quantum OIDC Transport Prototype**
 
-QuantumShield replaces the classical TLS handshake in an OpenID Connect authentication flow with KEMTLS — a signature-less key exchange protocol built on ML-KEM-768 (NIST FIPS 203). The result is a full OIDC provider where every credential, authorization code, and token travels over a post-quantum encrypted channel, and the server proves its identity implicitly through KEM decapsulation rather than a certificate signature.
+QuantumShield is an experimental research and learning prototype that explores ML-KEM-768, ML-DSA-65, AES-GCM and OIDC-style authorization flows. It contains local cryptographic demonstrations, an ML-KEM-pinned TCP prototype, and a browser key-delivery path that uses classical P-256 ECDH. It is **not a complete, independently validated KEMTLS/TLS implementation** and must not be used to protect production credentials or replace a standards-based TLS deployment.
 
-This project implements the protocol described in [Wiggers (2020), IACR ePrint 2020/534](https://eprint.iacr.org/2020/534) and applies it end-to-end: from TCP socket transport, through an HTTP adapter layer, to a browser-compatible hybrid handshake and a live interactive dashboard.
+The repository includes experiments inspired by [Wiggers (2020), IACR ePrint 2020/534](https://eprint.iacr.org/2020/534). The implementations are not a complete standards-compliant KEMTLS deployment: the browser path uses classical P-256 ECDH key delivery, the HTTP adapter uses an ML-DSA-authenticated ML-KEM exchange, and the native TCP path is a custom pinned-key/Finished-MAC prototype.
 
 ---
 
 <img width="765" height="476" alt="Screenshot 2026-05-25 002611" src="https://github.com/user-attachments/assets/5168da5a-49c8-4889-aa62-edd902cbfe9b" />
 
 ---
+
+## Security status
+
+This repository is an experimental prototype, not production security software. Do not deploy it as a TLS replacement. Keep ordinary HTTPS/TLS enabled at the external edge, use test credentials only, provision all server identity pins out of band, and store private keys and secrets outside the repository. Security claims require a full test run and independent protocol review. See [SECURITY_STATUS.md](SECURITY_STATUS.md) and [.env.example](.env.example) for required configuration and known limitations.
 
 ## Table of Contents
 
@@ -25,7 +29,7 @@ This project implements the protocol described in [Wiggers (2020), IACR ePrint 2
   - [Local Setup](#local-setup)
 - [Running the Demo](#running-the-demo)
 - [API Reference](#api-reference)
-- [Browser Compatibility](#browser-compatibility)
+- [Browser login limitations](#browser-login-limitations)
 - [Tests](#tests)
 - [Benchmarks](#benchmarks)
 - [References](#references)
@@ -34,7 +38,7 @@ This project implements the protocol described in [Wiggers (2020), IACR ePrint 2
 
 ## How It Works
 
-Standard TLS authenticates the server with a certificate signature (RSA or ECDSA). KEMTLS eliminates that signature entirely. Instead, the server's identity *is* its long-term ML-KEM-768 public key. If the server can decapsulate the client's ciphertext and produce the correct `Finished` MAC, it has proven possession of the private key — no signature required.
+The native TCP prototype pins a long-term ML-KEM-768 server public key out of band and uses transcript-bound Finished MAC messages. This is an experimental protocol implementation and has not received an independent cryptographic review. The HTTP/browser paths have different trust and key-delivery properties and must not be presented as equivalent to a complete KEMTLS deployment. The TCP-to-Flask relay is restricted to a small allowlist of OIDC routes and rebuilds HTTP/1.1 requests before injecting its private loopback proxy token; it is not a general-purpose HTTP proxy.
 
 **Handshake message sequence** (Wiggers 2020, §3, Fig. 1):
 
@@ -54,7 +58,7 @@ Client                                      Server
 
 Once the channel is established, all OIDC traffic (authorization request, authorization code, token exchange, userinfo) is encrypted with AES-256-GCM keyed from the KEM shared secret via HKDF-SHA256.
 
-OIDC ID Tokens are signed with **ML-DSA-65** (NIST FIPS 204) for independent third-party verification — signatures appear only at the application layer, never in the transport handshake.
+OIDC ID Tokens are signed with **ML-DSA-65** (NIST FIPS 204). The experimental HTTP key exchange also uses an ML-DSA transcript signature; the native TCP prototype authenticates a pinned ML-KEM server identity and uses transcript-bound Finished MAC messages. These different paths must not be conflated or described as an independently validated KEMTLS/TLS protocol.
 
 ---
 
@@ -67,8 +71,8 @@ OIDC ID Tokens are signed with **ML-DSA-65** (NIST FIPS 204) for independent thi
 │  Browser / CLI / Test Client                                    │
 │  ┌──────────────────┐   ┌─────────────────────────────────┐     │
 │  │  login.js        │   │  kemtls_client_tcp.py           │     │
-│  │  (hybrid KEMTLS) │   │  KEMTLSTCPSession               │     │
-│  │  ECDH P-256 wrap │   │  kemtls_http_adapter.py         │     │
+│  │  (P-256 key wrap)│   │  KEMTLSTCPSession               │     │
+│  │  P-256 ECDH wrap  │   │  kemtls_http_adapter.py         │     │
 │  └────────┬─────────┘   └──────────────┬────────────────── ┘    │
 └───────────┼──────────────────────────── ┼───────────────────────┘
             │ HTTPS / TCP                 │ Raw TCP :9001
@@ -92,7 +96,7 @@ OIDC ID Tokens are signed with **ML-DSA-65** (NIST FIPS 204) for independent thi
 │                                                                 │
 │  ┌─────────────────────────────────────────────────────────┐    │
 │  │  web_demo/pq_crypto_real.py                             │    │
-│  │  RealKEMTLS   ·   PQTokenService                        │    │
+│  │  LocalKEMDemo ·   PQTokenService                        │    │
 │  │  liboqs ML-KEM-768 + ML-DSA-65  (NIST FIPS 203/204)     │    │
 │  └─────────────────────────────────────────────────────────┘    │
 └─────────────────────────────────────────────────────────────────┘
@@ -102,8 +106,8 @@ There are two transport paths:
 
 | Path | Description | When to use |
 |------|-------------|-------------|
-| **Browser (Hybrid)** | Browser derives the KEMTLS session key via a two-round proxy handshake. P-256 ECDH delivers the ML-KEM-768-derived key to the browser; all subsequent OIDC traffic is encrypted with that key. | Web UI, any browser |
-| **TCP Native** | Full socket-level KEMTLS. Client and server exchange raw framed messages; no HTTP wrapping. | CLI, programmatic clients, `kemtls_http_adapter.py` |
+| **Browser demonstration** | The browser uses P-256 ECDH to unwrap a server-generated demonstration key. The browser does not perform ML-KEM; this is not a post-quantum browser handshake. Keep HTTPS enabled. | Web UI |
+| **TCP Native** | Experimental raw TCP prototype with an out-of-band pinned ML-KEM server key, KEM-derived channel key, and transcript-bound Finished MAC. It has not had independent protocol review and is not a TLS replacement. | CLI, programmatic clients |
 
 ---
 
@@ -127,41 +131,15 @@ There are two transport paths:
 | Key Derivation | HKDF-SHA256 | RFC 5869 | — |
 | Transcript Binding | SHA3-256 | NIST FIPS 202 | 256-bit |
 
-All post-quantum operations are performed by [liboqs](https://github.com/open-quantum-safe/liboqs) (Open Quantum Safe C library) via `liboqs-python`. There is no simulation or mock crypto anywhere in the codebase.
+The cryptographic primitives in the executable demonstrations use [liboqs](https://github.com/open-quantum-safe/liboqs) via `liboqs-python`. This does not mean every workflow is a complete post-quantum protocol: the browser path uses P-256 ECDH for key delivery, and several local demonstrations are not peer-to-peer handshakes.
 
 **Why SHA-256 inside HKDF and SHA3-256 for transcripts?** HKDF operates purely on symmetric material (the KEM shared secret); NIST's post-quantum requirements apply to public-key primitives. HKDF-SHA256 is used here to match the TLS 1.3 key schedule (RFC 8446 §7.1) and the KEMTLS paper's recommendation. SHA3-256 is used for handshake transcript binding to maintain domain separation from the KDF, consistent with Wiggers §3.
 
 ---
 
-## Performance
+## Performance and benchmark status
 
-Measured on x86-64 hardware using `metrics/benchmark.py` with real liboqs operations over 1,000 iterations.
-
-**Primitive latencies:**
-
-| Operation | Mean (ms) | Std (ms) | N |
-|-----------|-----------|----------|---|
-| ML-KEM-768 Keygen | 0.081 | 0.016 | 100 |
-| ML-KEM-768 Encapsulation | 0.059 | 0.009 | 100 |
-| ML-KEM-768 Decapsulation | 0.069 | 0.013 | 100 |
-| ML-DSA-65 Signing | 0.506 | 0.355 | 100 |
-| ML-DSA-65 Verification | 0.152 | 0.050 | 100 |
-| **Full KEMTLS Handshake** | **1.08** | 0.461 | 1000 |
-| OIDC Token Issuance | 0.58 | 0.287 | 1000 |
-| OIDC Token Verification | 0.17 | 0.054 | 1000 |
-
-**Protocol comparison:**
-
-| Metric | Classical TLS (RSA-2048) | PQ-TLS (reference) | KEMTLS (this project) |
-|--------|--------------------------|--------------------|-----------------------|
-| Handshake latency | ~0.92 ms | ~1.38 ms | **~1.08 ms** |
-| vs. PQ-TLS | — | baseline | **21.6% faster** |
-| Handshake message size | ~1.4 KB | ~10.8 KB | **~7.5 KB** |
-| Post-quantum secure | No | Yes | **Yes** |
-
-KEMTLS is 21.6% faster than standard PQ-TLS and 30% smaller on the wire because it eliminates the ML-DSA-65 signature (~3.3 KB) from the handshake entirely.
-
----
+Previously published aggregate protocol-comparison numbers have been withdrawn because the earlier methodology did not compare like-for-like protocol operations. `metrics/benchmark.py` now reports primitive timings and a clearly labelled component-operation model; it does not measure a complete KEMTLS or PQ-TLS protocol. Run the benchmark on the target machine and review the generated JSON before publishing any figures. Do not reuse the old 1.08 ms, 1.38 ms, 21.6% or 30% comparison claims.
 
 <!-- SCREENSHOT PLACEHOLDER
      Place a screenshot of the comparison page here showing the side-by-side
@@ -177,27 +155,27 @@ KEMTLS is 21.6% faster than standard PQ-TLS and 30% smaller on the wire because 
 ```
 QuantumShield/
 │
-├── kemtls/                        # Core protocol library
-│   ├── handshake.py               # KEMTLSHandshake — signature-less key exchange
+├── kemtls/                        # Experimental cryptographic building blocks
+│   ├── handshake.py               # Persistent ML-KEM TCP server identity
 │   └── channel.py                 # SecureChannel — AES-256-GCM over KEM shared secret
 │
 ├── web_demo/                      # Interactive web application
-│   ├── server.py                  # Flask server: OIDC provider + KEMTLS endpoints (~2300 lines)
-│   ├── pq_crypto_real.py          # RealKEMTLS + PQTokenService — liboqs wrapper
+│   ├── server.py                  # Flask app and experimental encrypted-channel endpoints
+│   ├── pq_crypto_real.py          # Local ML-KEM demo + PQTokenService — liboqs wrapper
 │   ├── tls_comparison_demo.py     # Classical TLS demo for side-by-side comparison
 │   ├── static/
-│   │   ├── login.js               # Browser hybrid KEMTLS handshake + OIDC flow
+│   │   ├── login.js               # P-256 browser key-delivery demo + OIDC-style flow
 │   │   ├── dashboard.js           # Live test runner + WebSocket updates
 │   │   ├── comparison.js          # Protocol benchmark visualisation
 │   │   └── particles.js           # Background canvas animation
 │   └── templates/
-│       ├── login.html             # KEMTLS login page
+│       ├── login.html             # Experimental browser login page
 │       ├── dashboard.html         # Security test dashboard
 │       ├── comparison.html        # KEMTLS vs TLS side-by-side
 │       └── tls_login.html         # Classical TLS login (control)
 │
-├── kemtls_server_tcp.py           # Hardened raw TCP KEMTLS server (port 9999)
-├── kemtls_client_tcp.py           # Raw TCP KEMTLS client
+├── kemtls_server_tcp.py           # Experimental pinned-key raw TCP KEM channel (port 9999)
+├── kemtls_client_tcp.py           # Client for the experimental raw TCP channel
 ├── kemtls_http_adapter.py         # requests-compatible KEMTLS session wrapper
 │
 ├── pq_crypto/
@@ -207,7 +185,7 @@ QuantumShield/
 │   └── benchmark.py               # Cryptographic benchmark suite
 │
 ├── benchmark/
-│   └── benchmark_compare.py       # KEMTLS vs TLS comparison benchmark
+│   └── benchmark_compare.py       # Deprecated shim; protocol comparison withdrawn
 │
 ├── scripts/
 │   └── demo_flow.py               # End-to-end automated demonstration
@@ -284,7 +262,7 @@ python web_demo/server.py
 gunicorn -k gevent -w 1 --timeout 300 --bind 0.0.0.0:9000 --chdir web_demo "server:app"
 ```
 
-Open [http://localhost:9000](http://localhost:9000). Default credentials: `admin` / `quantum123`.
+Open [http://localhost:9000](http://localhost:9000). Configure a user with `QUANTUMSHIELD_ADMIN_PASSWORD` before attempting login; no default account password is provided.
 
 ---
 
@@ -293,18 +271,23 @@ Open [http://localhost:9000](http://localhost:9000). Default credentials: `admin
 **Web interface**
 
 Navigate to `http://localhost:9000`. The landing page offers two paths:
-- **KEMTLS Login** — post-quantum handshake, step-by-step visualisation, ML-DSA-65 signed ID Token display
-- **Compare** — side-by-side latency chart of KEMTLS vs classical TLS
+- **Hybrid Login** — P-256 ECDH key-delivery wrapper, backend TCP identity-pinned exchange, and ML-DSA-65 signed ID Token display
+- **Compare** — classical TLS demonstration page; legacy aggregate TLS-vs-KEMTLS protocol benchmark endpoints are disabled
 
 **Programmatic (HTTP adapter)**
 
 ```python
+import os
 from kemtls_http_adapter import KEMTLSSession
 
 session = KEMTLSSession("http://localhost:9000")
-session.establish()                              # ML-KEM-768 handshake
+session.establish()                              # experimental ML-KEM/ML-DSA exchange
 
-result = session.authorize("admin", "quantum123")
+result = session.authorize(
+    os.environ["QUANTUMSHIELD_DEMO_USERNAME"],
+    os.environ["QUANTUMSHIELD_DEMO_PASSWORD"],
+    client_id="quantumshield-client",
+)
 print(result["authorization"]["code"])           # OIDC authorization code
 
 tokens = session.exchange_token(result["authorization"]["code"])
@@ -313,13 +296,17 @@ print(tokens["id_token"])                        # ML-DSA-65 signed JWT
 session.close()
 ```
 
-**Raw TCP (native KEMTLS)**
+**Raw TCP (experimental pinned-key channel)**
 
 ```python
 from kemtls_http_adapter import KEMTLSTCPSession
 
-session = KEMTLSTCPSession(host="127.0.0.1", port=9001)
-result  = session.authorize("admin", "quantum123")
+session = KEMTLSTCPSession(host="127.0.0.1", port=9999)
+result = session.authorize(
+    os.environ["QUANTUMSHIELD_DEMO_USERNAME"],
+    os.environ["QUANTUMSHIELD_DEMO_PASSWORD"],
+    client_id="tcp_test_client",
+)
 tokens  = session.exchange_token(result["authorization"]["code"])
 session.close()
 ```
@@ -331,7 +318,7 @@ session.close()
 python scripts/demo_flow.py
 ```
 
-This runs the full pipeline: KEMTLS handshake test, OIDC flow, benchmark comparison, and a summary report.
+This runs local cryptographic demonstrations, an optional configured TCP OIDC integration flow, and component-operation benchmarks. It does not run a complete TLS/KEMTLS protocol comparison.
 
 **Benchmark suite**
 
@@ -343,7 +330,7 @@ python metrics/benchmark.py
 
 ## API Reference
 
-All OIDC endpoints conform to [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html). The KEMTLS-specific endpoints handle channel establishment and encrypted message relay.
+The application provides an OIDC-style authorization-code demonstration with client binding, redirect allowlists, PKCE S256, expiring single-use codes, and signed prototype tokens. It has not undergone OpenID Foundation conformance testing and must not be represented as a certified or production authorization server. The experimental channel endpoints handle key exchange and encrypted message relay.
 
 ### OIDC Endpoints
 
@@ -351,7 +338,7 @@ All OIDC endpoints conform to [OpenID Connect Core 1.0](https://openid.net/specs
 |--------|------|-------------|
 | `GET` | `/.well-known/openid-configuration` | Discovery document |
 | `GET` | `/oidc/jwks` | JSON Web Key Set (ML-DSA-65 public key) |
-| `POST` | `/oidc/authorize` | Authorization endpoint (requires active KEMTLS channel) |
+| `POST` | `/oidc/authorize` | Authorization endpoint (requires the authenticated local TCP proxy) |
 | `POST` | `/oidc/token` | Token endpoint — returns ML-DSA-65 signed ID Token |
 | `GET` | `/oidc/userinfo` | Userinfo endpoint |
 | `POST` | `/oidc/logout` | Session logout |
@@ -360,10 +347,10 @@ All OIDC endpoints conform to [OpenID Connect Core 1.0](https://openid.net/specs
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/kemtls/handshake` | Full KEMTLS handshake (native clients) |
+| `POST` | `/kemtls/handshake` | Experimental ML-KEM exchange authenticated by an independently pinned ML-DSA signing key (no Finished MAC in this HTTP path) |
 | `POST` | `/kemtls/send` | Send encrypted OIDC payload over established channel |
-| `POST` | `/kemtls/browser-handshake` | Hybrid browser handshake (Round 1 — P-256 key delivery) |
-| `POST` | `/kemtls/browser-encap` | Browser encapsulation relay (Round 2) |
+| `POST` | `/kemtls/browser-handshake` | Server-generated demonstration key wrapped with P-256 ECDH; HTTPS required |
+| `POST` | `/kemtls/browser-encap` | Retired endpoint (410); browser-side ML-KEM is not implemented |
 
 ### OIDC Discovery document excerpt
 
@@ -380,17 +367,13 @@ All OIDC endpoints conform to [OpenID Connect Core 1.0](https://openid.net/specs
 
 ---
 
-## Browser Compatibility
+## Browser login limitations
 
-Browsers cannot load native shared libraries, so ML-KEM-768 cannot run client-side. QuantumShield solves this with a two-round proxy handshake:
+The browser login page does **not** run ML-KEM in the browser. It creates an ephemeral P-256 ECDH key pair using Web Crypto. The server generates a demonstration key using an ML-KEM primitive and wraps that key to the browser using P-256 ECDH and AES-256-GCM. The browser then encrypts the credential payload with the delivered key.
 
-1. **Round 1** — Browser generates an ephemeral P-256 keypair and sends the public key to the server. The server generates a real ML-KEM-768 keypair, derives the session key via HKDF-SHA256, wraps it under the browser's P-256 key using ECDH + AES-256-GCM, and returns the wrapped key.
+This is a key-delivery demonstration, not a browser-side ML-KEM exchange, not a standards-compliant KEMTLS handshake, and not post-quantum end-to-end security. The browser path depends on classical P-256 and standard HTTPS. The backend separately uses the experimental native TCP pinned-key/Finished-MAC prototype. Keep ordinary HTTPS/TLS enabled.
 
-2. **Round 2** — Browser decrypts the wrapped key using its P-256 private key via `crypto.subtle`. The ML-KEM-768-derived session key is now shared. All subsequent OIDC payloads are encrypted with that key.
-
-P-256 is used solely as a key-delivery envelope, never for OIDC data. The channel key is ML-KEM-768-derived throughout.
-
-**Requirement:** `crypto.subtle` is only available in [secure contexts](https://developer.mozilla.org/en-US/docs/Web/Security/Secure_Contexts) (`https://` or `localhost`). The app will fail with a `Cannot read properties of undefined (reading 'generateKey')` error if accessed over plain HTTP on a non-localhost hostname.
+`/kemtls/browser-encap` and `/kemtls/browser-encap-proxy` are retired and return an error; there is no browser-side liboqs-WASM encapsulation implementation in this repository.
 
 ---
 
@@ -400,14 +383,17 @@ P-256 is used solely as a key-delivery envelope, never for OIDC data. The channe
 # Unit + integration tests
 pytest tests/ -v
 
-# KEMTLS protocol tests (real crypto, no server needed)
+# Local ML-KEM/ML-DSA primitive/component demonstration (not a protocol test)
 pytest tests/test_kemtls_protocol.py -v
 
 # End-to-end OIDC flow (server must be running)
 pytest tests/test_kemtls_oidc_e2e.py -v
 
-# TCP bridge tests
-pytest tests/test_kemtls_oidc_bridge_e2e.py -v
+# TCP server identity tests (requires liboqs)
+pytest tests/test_kemtls_tcp_identity.py -v
+
+# OIDC PKCE/client/redirect validation tests
+pytest tests/test_oidc_security_helpers.py -v
 ```
 
 ---
@@ -419,22 +405,22 @@ Full methodology, raw numbers, and interpretation are in [BENCHMARKS.md](BENCHMA
 To reproduce:
 
 ```bash
-python metrics/benchmark.py          # primitive + handshake latencies
-python benchmark/benchmark_compare.py  # KEMTLS vs classical TLS comparison
+python metrics/benchmark.py          # primitive and component-operation timings only
+# Do not run the withdrawn legacy TLS-vs-KEMTLS comparison script.
 ```
 
 ---
 
 ## Deployment
 
-The repository includes a `render.yaml` for one-click deployment on [Render](https://render.com). Push to GitHub, connect the repo on Render, and it builds the Docker image and deploys automatically with HTTPS.
+The repository includes a Render Blueprint for an experimental demo. Set the required secrets in the Render dashboard before use. Render Free services have ephemeral filesystems and cannot attach persistent disks; therefore the default filesystem-backed identity keys can change on restart/redeploy. Do not use the Free plan for a deployment that depends on stable private-key identity. Use a paid persistent disk or an external managed key store before exposing the service to real users.
 
 ```yaml
 services:
   - type: web
     name: quantumshield
     env: docker
-    plan: free
+    plan: free  # demo only; filesystem is ephemeral on the Free plan
     healthCheckPath: /
 ```
 

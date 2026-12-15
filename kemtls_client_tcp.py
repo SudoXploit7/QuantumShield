@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kemtls.handshake import KEM_ALG
 from kemtls.channel import SecureChannel
 from oqs import KeyEncapsulation
+from web_demo.oidc_security import create_pkce_pair
 
 
 TCP_KEMTLS_PORT = 9999
@@ -53,6 +54,7 @@ class KEMTLSTCPClient:
         self.sock: socket.socket | None = None
         self.channel: SecureChannel | None = None
         self.kem = KeyEncapsulation(KEM_ALG)
+        self._pending_authorizations: dict[str, dict[str, str]] = {}
 
         # An explicit constructor value takes precedence. Otherwise read the
         # independently provisioned pin from the client process environment.
@@ -390,7 +392,7 @@ class KEMTLSTCPClient:
             f"Host: {self.server_host}\r\n"
             "Content-Type: application/json\r\n"
             f"Content-Length: {len(body)}\r\n"
-            "Connection: keep-alive\r\n\r\n"
+            "Connection: close\r\n\r\n"
         ).encode("ascii") + body
         encrypted_request = self.channel.encrypt(request)
         self._send_message({"type": "ENCRYPTED_DATA", "data": encrypted_request.hex()})
@@ -400,28 +402,38 @@ class KEMTLSTCPClient:
         self,
         username: str,
         password: str = "",
-        client_id: str = "tcp_client",
+        client_id: str = "tcp_test_client",
         state: str | None = None,
+        redirect_uri: str = "",
     ) -> dict:
-        """Send an OIDC authorization request through the encrypted TCP channel."""
+        """Send an authorization request with a fresh PKCE S256 verifier."""
+        verifier, challenge = create_pkce_pair()
         payload = {
             "username": username,
             "password": password,
             "client_id": client_id,
             "response_type": "code",
+            "redirect_uri": redirect_uri,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
         }
         if state is not None:
             payload["state"] = state
         try:
             response = self._send_http_json("/oidc/authorize", payload)
             if response.get("success"):
-                return {
-                    "status": "success",
-                    "auth_code": response.get("authorization", {}).get("code", ""),
+                auth_code = response.get("authorization", {}).get("code", "")
+                if not isinstance(auth_code, str) or not auth_code:
+                    return {"status": "error", "message": "Authorization response omitted code"}
+                self._pending_authorizations[auth_code] = {
+                    "client_id": client_id,
+                    "redirect_uri": redirect_uri,
+                    "code_verifier": verifier,
                 }
+                return {"status": "success", "auth_code": auth_code}
             return {
                 "status": "error",
-                "message": response.get("message", response.get("error", "Authorization failed")),
+                "message": response.get("message", response.get("error_description", response.get("error", "Authorization failed"))),
             }
         except Exception as exc:
             return {"status": "error", "message": str(exc)}
@@ -430,25 +442,37 @@ class KEMTLSTCPClient:
         self,
         auth_code: str,
         username: str = "",
-        client_id: str = "tcp_client",
+        client_id: str | None = None,
     ) -> dict:
-        """Exchange an authorization code for an OIDC token over TCP."""
+        """Exchange only an auth code created by this client instance, with PKCE."""
+        pending = self._pending_authorizations.get(auth_code)
+        if pending is None:
+            return {"status": "error", "message": "No matching pending authorization/PKCE verifier"}
+        expected_client_id = pending["client_id"]
+        if client_id is not None and client_id != expected_client_id:
+            return {"status": "error", "message": "client_id does not match the authorization request"}
+
+        payload = {
+            "code": auth_code,
+            "grant_type": "authorization_code",
+            "client_id": expected_client_id,
+            "redirect_uri": pending["redirect_uri"],
+            "code_verifier": pending["code_verifier"],
+        }
         try:
-            response = self._send_http_json(
-                "/oidc/token",
-                {
-                    "code": auth_code,
-                    "grant_type": "authorization_code",
-                    "client_id": client_id,
-                },
-            )
+            response = self._send_http_json("/oidc/token", payload)
             if response.get("id_token"):
+                self._pending_authorizations.pop(auth_code, None)
                 return {
                     "status": "success",
                     "id_token": response["id_token"],
+                    "access_token": response.get("access_token", ""),
                     "sig_pk_hex": response.get("sig_pk_hex", ""),
                 }
-            return {"status": "error", "message": response.get("error", "Token exchange failed")}
+            return {
+                "status": "error",
+                "message": response.get("error_description", response.get("error", "Token exchange failed")),
+            }
         except Exception as exc:
             return {"status": "error", "message": str(exc)}
 

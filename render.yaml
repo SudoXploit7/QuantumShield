@@ -3,9 +3,17 @@ services:
     name: quantumshield
     env: docker
     region: ohio
-    plan: free
+    plan: free # Demonstration only: Render Free filesystem is ephemeral and has no persistent disk.
     healthCheckPath: /
     envVars:
       - key: FLASK_SESSION_SECURE
         value: "1"
-      # PORT is provided automatically by Render
+      - key: QUANTUMSHIELD_FLASK_SECRET_KEY
+        generateValue: true
+      - key: QUANTUMSHIELD_INTERNAL_PROXY_TOKEN
+        generateValue: true
+      - key: QUANTUMSHIELD_ADMIN_PASSWORD
+        sync: false
+      # For production-like persistence, attach paid persistent storage or use
+      # an external key manager and set the *_KEY_FILE variables accordingly.
+      # PORT is provided automatically by Render.

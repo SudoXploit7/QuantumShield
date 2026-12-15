@@ -64,42 +64,28 @@ def setup_tls_comparison(app, OIDC_USERS, _verify_password, log_event, login_req
     @app.route("/api/benchmark/authentication-latency", methods=["POST"])
     @login_required
     def api_benchmark_auth_latency():
-        """
-        Standalone authentication latency benchmark.
-        Measures full OIDC round-trip (handshake + token + verify) for TLS vs KEMTLS.
-        Includes Schardong paper reference values for direct comparison.
-        """
-        try:
-            from benchmark.benchmark_compare import benchmark_auth_latency
-            # Reduced iterations for web-triggered benchmarks on Render/Production
-            iterations = int(os.environ.get("BENCHMARK_ITERATIONS", 100))
-            log_event("Benchmark", f"Starting authentication latency benchmark ({iterations} iterations)...", "INFO", "INFO")
-            result = benchmark_auth_latency(iterations=iterations)
-            log_event("Benchmark", "Authentication latency benchmark complete", "PASS", "INFO")
-            return jsonify({"success": True, "data": result})
-        except Exception as e:
-            log_event("Benchmark", f"Auth latency benchmark failed: {e}", "FAIL", "ERROR")
-            return jsonify({"success": False, "error": str(e)}), 500
+        return jsonify({
+            "success": False,
+            "error": "benchmark_withdrawn",
+            "message": (
+                "The previous CPU-only TLS-vs-KEMTLS comparison was withdrawn because "
+                "it did not measure equivalent complete protocols. Use metrics/benchmark.py "
+                "for primitive/component-operation measurements only."
+            ),
+        }), 410
 
 
     @app.route("/api/benchmark/full-comparison", methods=["POST"])
     @login_required
     def api_full_benchmark_comparison():
-        """
-        Run full TLS vs KEMTLS comparison benchmark.
-        Returns comprehensive performance data for the comparison dashboard.
-        """
-        try:
-            from benchmark.benchmark_compare import run_full_comparison
-            # Reduced iterations for web-triggered benchmarks on Render/Production
-            iterations = int(os.environ.get("BENCHMARK_ITERATIONS", 100))
-            log_event("Benchmark", f"Starting TLS vs KEMTLS full comparison ({iterations} iterations)...", "INFO", "INFO")
-            result = run_full_comparison(iterations=iterations)
-            log_event("Benchmark", "Full comparison benchmark complete", "PASS", "INFO")
-            return jsonify({"success": True, "data": result})
-        except Exception as e:
-            log_event("Benchmark", f"Full comparison failed: {e}", "FAIL", "ERROR")
-            return jsonify({"success": False, "error": str(e)}), 500
+        return jsonify({
+            "success": False,
+            "error": "benchmark_withdrawn",
+            "message": (
+                "The previous TLS-vs-KEMTLS protocol comparison is disabled. "
+                "No full protocol comparison results are currently published."
+            ),
+        }), 410
 
 
     @app.route("/api/benchmark/download-pdf", methods=["GET"])

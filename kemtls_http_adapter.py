@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from kemtls.handshake import KEM_ALG, SIG_ALG
+from web_demo.oidc_security import create_pkce_pair
 
 
 class KEMTLSChannel:
@@ -65,6 +66,7 @@ class KEMTLSSession:
         self.session_id = None
         self.channel = None
         self._http = requests.Session()
+        self._pending_authorizations: dict[str, dict[str, str]] = {}
 
     def establish(self) -> dict:
         """Perform the HTTP handshake and establish the local encrypted channel."""
@@ -226,27 +228,52 @@ class KEMTLSSession:
             raise RuntimeError("Failed to decrypt or decode OIDC response") from exc
 
     def authorize(self, username: str, password: str, **kwargs) -> dict:
-        """Send an OIDC authorization request through the encrypted channel."""
+        """Send authorization with a fresh PKCE S256 verifier."""
+        client_id = kwargs.get("client_id", "quantumshield-client")
+        redirect_uri = kwargs.get("redirect_uri", "")
+        verifier, challenge = create_pkce_pair()
         request_data = {
             "type": "authorize",
             "username": username,
             "password": password,
             "response_type": kwargs.get("response_type", "code"),
-            "client_id": kwargs.get("client_id", "quantumshield-client"),
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
             "state": kwargs.get("state", os.urandom(16).hex()),
             "nonce": kwargs.get("nonce", os.urandom(16).hex()),
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
         }
-        return self.send_oidc_request(request_data)
+        response = self.send_oidc_request(request_data)
+        auth_code = response.get("authorization", {}).get("code") if isinstance(response, dict) else None
+        if isinstance(auth_code, str) and auth_code:
+            self._pending_authorizations[auth_code] = {
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier,
+            }
+        return response
 
     def exchange_token(self, auth_code: str, **kwargs) -> dict:
-        """Exchange an authorization code for tokens through the encrypted channel."""
+        """Exchange an auth code using its paired PKCE verifier and client binding."""
+        pending = self._pending_authorizations.get(auth_code)
+        if pending is None:
+            return {"error": "invalid_request", "message": "No matching pending authorization/PKCE verifier"}
+        requested_client_id = kwargs.get("client_id", pending["client_id"])
+        if requested_client_id != pending["client_id"]:
+            return {"error": "invalid_request", "message": "client_id does not match the authorization request"}
         request_data = {
             "type": "token",
             "code": auth_code,
             "grant_type": "authorization_code",
-            "client_id": kwargs.get("client_id", "quantumshield-client"),
+            "client_id": pending["client_id"],
+            "redirect_uri": pending["redirect_uri"],
+            "code_verifier": pending["code_verifier"],
         }
-        return self.send_oidc_request(request_data)
+        response = self.send_oidc_request(request_data)
+        if isinstance(response, dict) and response.get("success"):
+            self._pending_authorizations.pop(auth_code, None)
+        return response
 
     def get_userinfo(self, access_token: str) -> dict:
         """Fetch OIDC user information through the encrypted channel."""
@@ -268,7 +295,7 @@ class KEMTLSTCPSession:
     def __init__(
         self,
         host: str = "127.0.0.1",
-        port: int = int(os.environ.get("KEMTLS_TCP_PORT", 9001)),
+        port: int = int(os.environ.get("KEMTLS_TCP_PORT", 9999)),
     ):
         self.host = host
         self.port = port
@@ -291,26 +318,33 @@ class KEMTLSTCPSession:
         return self._client.send_encrypted(payload)
 
     def authorize(self, username: str, password: str, **kwargs) -> dict:
-        """Send an OIDC authorization request over TCP KEMTLS."""
-        return self._send({
-            "type": "authorize",
-            "username": username,
-            "password": password,
-            "response_type": kwargs.get("response_type", "code"),
-            "client_id": kwargs.get("client_id", "quantumshield-client"),
-            "state": kwargs.get("state", os.urandom(16).hex()),
-            "nonce": kwargs.get("nonce", os.urandom(16).hex()),
-            "redirect_uri": kwargs.get("redirect_uri", ""),
-        })
+        """Authorize via the native client, which manages a paired PKCE verifier."""
+        self._ensure_connected()
+        result = self._client.authorize(
+            username=username,
+            password=password,
+            client_id=kwargs.get("client_id", "quantumshield-client"),
+            state=kwargs.get("state"),
+            redirect_uri=kwargs.get("redirect_uri", ""),
+        )
+        if result.get("status") == "success":
+            return {"success": True, "authorization": {"code": result["auth_code"]}}
+        return {"success": False, "error": result.get("message", "Authorization failed")}
 
     def exchange_token(self, auth_code: str, **kwargs) -> dict:
-        """Exchange an authorization code for tokens over TCP KEMTLS."""
-        return self._send({
-            "type": "token",
-            "code": auth_code,
-            "grant_type": "authorization_code",
-            "client_id": kwargs.get("client_id", "quantumshield-client"),
-        })
+        """Exchange via the native client, preserving client/redirect/PKCE binding."""
+        self._ensure_connected()
+        result = self._client.get_token(
+            auth_code,
+            client_id=kwargs.get("client_id"),
+        )
+        if result.get("status") == "success":
+            return {
+                "success": True,
+                "id_token": result.get("id_token"),
+                "access_token": result.get("access_token"),
+            }
+        return {"success": False, "error": result.get("message", "Token exchange failed")}
 
     def get_userinfo(self, access_token: str) -> dict:
         """Fetch OIDC user information over TCP KEMTLS."""
@@ -341,8 +375,8 @@ if __name__ == "__main__":
     print("HTTP path (application-layer):")
     print("  session = KEMTLSSession('http://localhost:9000')")
     print("  session.establish()")
-    print("  result = session.authorize('admin', 'quantum123')")
+    print("  result = session.authorize(os.environ[\'QUANTUMSHIELD_DEMO_USERNAME\'], os.environ[\'QUANTUMSHIELD_DEMO_PASSWORD\'])")
     print()
     print("TCP path (socket-level):")
     print("  session = KEMTLSTCPSession(host='127.0.0.1', port=9001)")
-    print("  result = session.authorize('admin', 'quantum123')")
+    print("  result = session.authorize(os.environ[\'QUANTUMSHIELD_DEMO_USERNAME\'], os.environ[\'QUANTUMSHIELD_DEMO_PASSWORD\'])")

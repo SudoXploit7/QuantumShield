@@ -1,31 +1,23 @@
-import sys
-import urllib.request
-import json
-import time
+"""Integration check that an untrusted caller cannot forge the KEMTLS proxy header.
 
-port = sys.argv[1] if len(sys.argv) > 1 else '9000'
-time.sleep(2) # Give server time to bind
+Set QUANTUMSHIELD_RUN_INTEGRATION_TESTS=1 to contact a running local server.
+This test intentionally sends no proxy token and must receive HTTP 403.
+"""
+import os
+import pytest
+import requests
 
-req = urllib.request.Request(f"http://127.0.0.1:{port}/oidc/authorize", 
-    data=json.dumps({
-        "username": "admin", 
-        "password": "quantum123", 
-        "response_type": "code", 
-        "client_id": "quantumshield-dashboard",
-        "redirect_uri": "http://localhost:5000/callback",
-        "state": "xyz",
-        "nonce": "1234",
-        "code_challenge": "abc",
-        "code_challenge_method": "S256"
-    }).encode(),
-    headers={"Content-Type": "application/json"})
 
-try:
-    with urllib.request.urlopen(req) as response:
-        print("Success:")
-        print(response.read().decode())
-except urllib.error.HTTPError as e:
-    print(f"Error {e.code}:")
-    print(e.read().decode())
-except Exception as e:
-    print(f"Error: {e}")
+@pytest.mark.skipif(
+    os.environ.get("QUANTUMSHIELD_RUN_INTEGRATION_TESTS") != "1",
+    reason="set QUANTUMSHIELD_RUN_INTEGRATION_TESTS=1 to run against a live server",
+)
+def test_forged_kemtls_session_header_is_rejected():
+    port = os.environ.get("QUANTUMSHIELD_TEST_HTTP_PORT", "9000")
+    response = requests.post(
+        f"http://127.0.0.1:{port}/oidc/authorize",
+        json={"client_id": "tcp_test_client", "response_type": "code"},
+        headers={"X-KEMTLS-Session": "true"},
+        timeout=5,
+    )
+    assert response.status_code == 403

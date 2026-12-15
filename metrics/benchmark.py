@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
-"""
-Real Post-Quantum Cryptographic Benchmark
+"""Primitive and component-operation benchmark for QuantumShield.
 
-Measures actual performance of:
-  - ML-KEM-768 (Kyber768): keygen, encapsulation, decapsulation
-  - ML-DSA-65  (Dilithium3): keygen, signing, verification
-  - Full KEMTLS handshake
-  - JWT token generation and verification
-
-All measurements use real liboqs operations — no simulation.
+Measures ML-KEM and ML-DSA primitive operations, a local in-process
+component demonstration, and token signing/verification. It does NOT measure
+a complete KEMTLS, TLS 1.3, PQ-TLS, or end-to-end OIDC protocol.
+All cryptographic primitive calls use liboqs; no protocol-level security or
+performance claim should be inferred from these microbenchmarks.
 """
 
 import hashlib
@@ -127,202 +124,181 @@ def benchmark_sig(iterations=100):
     }
 
 
-def benchmark_kemtls_handshake(iterations=1000):
-    """Benchmark full KEMTLS handshake (keygen + encap + decap + sign + verify)."""
-    WARMUP = 20
-    handshake_times = []
-    phase_times = {"keygen": [], "encap": [], "decap": [], "sign": [], "verify": []}
+def benchmark_kem_mldsa_signature_demo(iterations=1000):
+    """Measure a local ML-KEM + ML-DSA component demo, not a KEMTLS protocol.
 
-    # Warmup rounds — discarded to avoid JIT / cache cold-start bias
-    for _ in range(WARMUP):
-        _kem = oqs.KeyEncapsulation(KEM_ALG)
-        _pk = _kem.generate_keypair()
-        _sig = oqs.Signature(SIG_ALG)
-        _sig.generate_keypair()
-        _ct, _ss = oqs.KeyEncapsulation(KEM_ALG).encap_secret(_pk)
-        _kem.decap_secret(_ct)
-
-    for _ in range(iterations):
-        hs_start = time.perf_counter()
-
-        # Server keygen
-        t0 = time.perf_counter()
-        kem = oqs.KeyEncapsulation(KEM_ALG)
-        kem_pk = kem.generate_keypair()
-        sig = oqs.Signature(SIG_ALG)
-        sig_pk = sig.generate_keypair()
-        phase_times["keygen"].append((time.perf_counter() - t0) * 1000)
-
-        # Client encapsulation
-        t0 = time.perf_counter()
-        client_kem = oqs.KeyEncapsulation(KEM_ALG)
-        ct, ss_client = client_kem.encap_secret(kem_pk)
-        phase_times["encap"].append((time.perf_counter() - t0) * 1000)
-
-        # Server decapsulation
-        t0 = time.perf_counter()
-        ss_server = kem.decap_secret(ct)
-        phase_times["decap"].append((time.perf_counter() - t0) * 1000)
-
-        # Server signs transcript
-        transcript = kem_pk + sig_pk + ct
-        transcript_hash = hashlib.sha3_256(transcript).digest()
-        t0 = time.perf_counter()
-        signature = sig.sign(transcript_hash)
-        phase_times["sign"].append((time.perf_counter() - t0) * 1000)
-
-        # Client verifies
-        verifier = oqs.Signature(SIG_ALG)
-        t0 = time.perf_counter()
-        valid = verifier.verify(transcript_hash, signature, sig_pk)
-        phase_times["verify"].append((time.perf_counter() - t0) * 1000)
-
-        handshake_times.append((time.perf_counter() - hs_start) * 1000)
-
-        assert ss_client == ss_server
-        assert valid
-
-    total_bytes = len(kem_pk) + len(sig_pk) + len(ct) + len(signature)
-
-    return {
-        "iterations": iterations,
-        "total_handshake": _stats(handshake_times),
-        "phases": {k: _stats(v) for k, v in phase_times.items()},
-        "message_sizes_bytes": {
-            "server_hello": len(kem_pk) + len(sig_pk),
-            "client_kem": len(ct),
-            "server_auth": len(signature),
-            "total": total_bytes,
-        },
-    }
-
-
-def benchmark_pqtls_emulation(iterations=1000):
-    """
-    Emulate PQ-TLS handshake cost for a side-by-side comparison with KEMTLS.
-
-    PQ-TLS is modelled as the measured KEMTLS baseline plus one additional
-    ML-DSA signing and verification operation over a certificate transcript.
-    The certificate signing key is generated once before the timed iterations,
-    as a deployed certificate key would already exist before a handshake.
-
-    IMPORTANT: This is a model, not a live PQ-TLS implementation or a complete
-    TLS 1.3 benchmark. The measured additional operation excludes key generation.
+    Long-lived server KEM and ML-DSA identity keys are generated once before
+    timing. Each timed sample measures client encapsulation, server
+    decapsulation, transcript signing and signature verification. There is no
+    network, independent peer, TLS record layer, or protocol-level security
+    claim in this measurement.
     """
     if not isinstance(iterations, int) or isinstance(iterations, bool) or iterations < 1:
         raise ValueError("iterations must be a positive integer")
 
     WARMUP = 20
-    kemtls_times = []
-    pqtls_times = []
-    extra_rtt_times = []
-    cert_transcript = hashlib.sha3_256(
-        b"pqtls-cert-transcript-binding-test"
-    ).digest()
+    kem_server = oqs.KeyEncapsulation(KEM_ALG)
+    kem_server_pk = kem_server.generate_keypair()
+    signer = oqs.Signature(SIG_ALG)
+    sig_server_pk = signer.generate_keypair()
+    kem_client = oqs.KeyEncapsulation(KEM_ALG)
+    verifier = oqs.Signature(SIG_ALG)
 
-    # Generate the certificate signing key ONCE, outside every timed region.
-    # This models a certificate key that already exists before a handshake.
-    cert_keygen_start = time.perf_counter()
-    cert_sig_obj = oqs.Signature(SIG_ALG)
-    cert_sig_pk = cert_sig_obj.generate_keypair()
-    cert_keygen_ms = (time.perf_counter() - cert_keygen_start) * 1000
-    cert_verifier = oqs.Signature(SIG_ALG)
+    handshake_times = []
+    phase_times = {"encapsulation": [], "decapsulation": [], "signing": [], "verification": []}
 
-    # Warm up the additional Sign+Verify operations outside the timed samples.
     for _ in range(WARMUP):
-        warmup_signature = cert_sig_obj.sign(cert_transcript)
-        warmup_valid = cert_verifier.verify(
-            cert_transcript, warmup_signature, cert_sig_pk
-        )
-        if not warmup_valid:
-            raise RuntimeError("PQ-TLS benchmark warmup signature verification failed")
-
-    # Warm up the KEM operations; these samples are discarded.
-    for _ in range(WARMUP):
-        warmup_kem = oqs.KeyEncapsulation(KEM_ALG)
-        warmup_pk = warmup_kem.generate_keypair()
-        warmup_client = oqs.KeyEncapsulation(KEM_ALG)
-        warmup_ct, warmup_ss_client = warmup_client.encap_secret(warmup_pk)
-        warmup_ss_server = warmup_kem.decap_secret(warmup_ct)
-        if warmup_ss_client != warmup_ss_server:
-            raise RuntimeError("KEM benchmark warmup shared-secret mismatch")
+        warm_ct, warm_client_ss = kem_client.encap_secret(kem_server_pk)
+        warm_server_ss = kem_server.decap_secret(warm_ct)
+        if warm_client_ss != warm_server_ss:
+            raise RuntimeError("KEM warmup shared-secret mismatch")
+        warm_transcript_hash = hashlib.sha3_256(kem_server_pk + warm_ct).digest()
+        warm_signature = signer.sign(warm_transcript_hash)
+        if not verifier.verify(warm_transcript_hash, warm_signature, sig_server_pk):
+            raise RuntimeError("ML-DSA warmup verification failed")
 
     for _ in range(iterations):
-        # Measure the existing KEMTLS baseline.
         hs_start = time.perf_counter()
-        kem = oqs.KeyEncapsulation(KEM_ALG)
-        kem_pk = kem.generate_keypair()
-        sig = oqs.Signature(SIG_ALG)
-        sig_pk = sig.generate_keypair()
-        client_kem = oqs.KeyEncapsulation(KEM_ALG)
-        ct, ss_client = client_kem.encap_secret(kem_pk)
-        ss_server = kem.decap_secret(ct)
-        transcript = kem_pk + sig_pk + ct
-        transcript_hash = hashlib.sha3_256(transcript).digest()
-        signature = sig.sign(transcript_hash)
-        verifier = oqs.Signature(SIG_ALG)
-        signature_valid = verifier.verify(transcript_hash, signature, sig_pk)
-        kemtls_time = (time.perf_counter() - hs_start) * 1000
-        kemtls_times.append(kemtls_time)
+        t0 = time.perf_counter()
+        ciphertext, client_secret = kem_client.encap_secret(kem_server_pk)
+        phase_times["encapsulation"].append((time.perf_counter() - t0) * 1000)
 
-        if ss_client != ss_server:
-            raise RuntimeError("KEMTLS benchmark shared-secret mismatch")
-        if not signature_valid:
-            raise RuntimeError("KEMTLS benchmark signature verification failed")
+        t0 = time.perf_counter()
+        server_secret = kem_server.decap_secret(ciphertext)
+        phase_times["decapsulation"].append((time.perf_counter() - t0) * 1000)
+        if client_secret != server_secret:
+            raise RuntimeError("KEM client/server shared-secret mismatch")
 
-        # Measure ONLY one certificate Sign + Verify pair.
-        # Signer, verifier and certificate key were prepared before this timer.
+        transcript_hash = hashlib.sha3_256(kem_server_pk + ciphertext).digest()
+        t0 = time.perf_counter()
+        signature = signer.sign(transcript_hash)
+        phase_times["signing"].append((time.perf_counter() - t0) * 1000)
+
+        t0 = time.perf_counter()
+        valid = verifier.verify(transcript_hash, signature, sig_server_pk)
+        phase_times["verification"].append((time.perf_counter() - t0) * 1000)
+        if not valid:
+            raise RuntimeError("ML-DSA signature verification failed")
+
+        handshake_times.append((time.perf_counter() - hs_start) * 1000)
+
+    message_sizes = {
+        "server_kem_public_key_bytes": len(kem_server_pk),
+        "server_signature_public_key_bytes": len(sig_server_pk),
+        "client_kem_ciphertext_bytes": len(ciphertext),
+        "server_signature_bytes": len(signature),
+    }
+    message_sizes["total_bytes"] = sum(message_sizes.values())
+
+    return {
+        "measurement_type": "LOCAL COMPONENT DEMONSTRATION — NOT A COMPLETE KEMTLS/TLS HANDSHAKE",
+        "iterations": iterations,
+        "total_operation_time": _stats(handshake_times),
+        "phases": {key: _stats(values) for key, values in phase_times.items()},
+        "identity_key_setup": {
+            "server_kem_keypairs_generated_before_timing": 1,
+            "server_signature_keypairs_generated_before_timing": 1,
+            "identity_key_generation_in_timed_samples": False,
+        },
+        "message_sizes_bytes": message_sizes,
+        "security_limitations": [
+            "Both KEM roles and signature verification are executed in one process.",
+            "No network peer or TLS record layer is measured.",
+            "This is not evidence of protocol authentication or production security.",
+        ],
+    }
+
+
+# Backward-compatible function name for any local callers. Its output clearly
+# labels the measurement as a component demo rather than a full KEMTLS handshake.
+def benchmark_kemtls_handshake(iterations=1000):
+    return benchmark_kem_mldsa_signature_demo(iterations=iterations)
+
+
+def benchmark_pqtls_emulation(iterations=1000):
+    """Compare KEM-only primitive operations with a KEM+ML-DSA component model.
+
+    This is deliberately NOT described as a protocol or handshake benchmark.
+    Server identity keys and signer/verifier objects are prepared outside the
+    timed loop. Only the operations explicitly named in the returned report are
+    included in each timed sample.
+    """
+    if not isinstance(iterations, int) or isinstance(iterations, bool) or iterations < 1:
+        raise ValueError("iterations must be a positive integer")
+
+    WARMUP = 20
+    server_kem = oqs.KeyEncapsulation(KEM_ALG)
+    server_kem_pk = server_kem.generate_keypair()
+    client_kem = oqs.KeyEncapsulation(KEM_ALG)
+    signer = oqs.Signature(SIG_ALG)
+    signing_pk = signer.generate_keypair()
+    verifier = oqs.Signature(SIG_ALG)
+
+    kem_only_times = []
+    signature_model_times = []
+    sign_verify_overhead_times = []
+
+    for _ in range(WARMUP):
+        warm_ct, warm_client_ss = client_kem.encap_secret(server_kem_pk)
+        warm_server_ss = server_kem.decap_secret(warm_ct)
+        if warm_client_ss != warm_server_ss:
+            raise RuntimeError("KEM component-model warmup failed")
+        warm_digest = hashlib.sha3_256(server_kem_pk + warm_ct).digest()
+        warm_signature = signer.sign(warm_digest)
+        if not verifier.verify(warm_digest, warm_signature, signing_pk):
+            raise RuntimeError("ML-DSA component-model warmup failed")
+
+    for _ in range(iterations):
+        baseline_start = time.perf_counter()
+        ciphertext, client_secret = client_kem.encap_secret(server_kem_pk)
+        server_secret = server_kem.decap_secret(ciphertext)
+        baseline_ms = (time.perf_counter() - baseline_start) * 1000
+        if client_secret != server_secret:
+            raise RuntimeError("KEM-only baseline shared-secret mismatch")
+        kem_only_times.append(baseline_ms)
+
+        digest = hashlib.sha3_256(server_kem_pk + ciphertext).digest()
         extra_start = time.perf_counter()
-        cert_signature = cert_sig_obj.sign(cert_transcript)
-        cert_signature_valid = cert_verifier.verify(
-            cert_transcript, cert_signature, cert_sig_pk
-        )
-        extra_rtt = (time.perf_counter() - extra_start) * 1000
-
-        if not cert_signature_valid:
-            raise RuntimeError("PQ-TLS emulation certificate signature verification failed")
-
-        extra_rtt_times.append(extra_rtt)
-        pqtls_times.append(kemtls_time + extra_rtt)
+        signature = signer.sign(digest)
+        if not verifier.verify(digest, signature, signing_pk):
+            raise RuntimeError("ML-DSA Sign+Verify model failed")
+        extra_ms = (time.perf_counter() - extra_start) * 1000
+        sign_verify_overhead_times.append(extra_ms)
+        signature_model_times.append(baseline_ms + extra_ms)
 
     return {
         "iterations": iterations,
         "description": (
-            "PQ-TLS model = measured KEMTLS baseline + one additional ML-DSA "
-            "Sign+Verify pair; certificate signing key generation is excluded "
-            "from the timed per-handshake overhead"
+            "KEM-only primitive-operation baseline compared with the same KEM operations "
+            "plus one ML-DSA Sign+Verify pair. This is a component model only."
         ),
         "methodology_disclaimer": (
-            "IMPORTANT: This project does not contain a live PQ-TLS implementation. "
-            "PQ-TLS figures are MODELLED, not measured as a complete protocol. "
-            "The model adds one ML-DSA Sign+Verify pair to the measured KEMTLS "
-            "baseline. The certificate signing key is generated once before the "
-            "timed iterations; key generation, signer/verifier construction and "
-            "warmup are excluded from the per-handshake extra Sign+Verify timing. "
-            "All KEMTLS baseline timings are measured from liboqs operations."
+            "Neither value is a live KEMTLS, TLS 1.3, or PQ-TLS protocol measurement. "
+            "The baseline includes one ML-KEM encapsulation and one decapsulation using "
+            "a pre-generated server identity key. The model adds one ML-DSA signing and "
+            "one verification operation using a pre-generated signing key. Network, "
+            "protocol framing, certificate processing, key schedule and round trips "
+            "are excluded."
         ),
-        "kemtls": _stats(kemtls_times),
-        "pqtls_emulated": _stats(pqtls_times),
-        "pqtls_measurement_type": (
-            "MODELLED (not a live PQ-TLS measurement) — KEMTLS baseline plus "
-            "one additional Sign+Verify pair"
-        ),
-        "extra_rtt_overhead": _stats(extra_rtt_times),
-        "extra_operation_counts_per_iteration": {
-            "sign": 1,
-            "verify": 1,
+        "kem_only_baseline": _stats(kem_only_times),
+        "kem_plus_signature_component_model": _stats(signature_model_times),
+        "additional_sign_verify_operation_time": _stats(sign_verify_overhead_times),
+        "additional_operation_counts_per_iteration": {
+            "ml_dsa_sign": 1,
+            "ml_dsa_verify": 1,
             "signing_key_generation": 0,
             "signer_verifier_construction": 0,
         },
-        "certificate_signing_key_setup": {
-            "key_generation_count_before_timed_iterations": 1,
-            "setup_duration_ms": round(cert_keygen_ms, 4),
-            "included_in_extra_rtt_overhead": False,
+        "identity_key_setup": {
+            "server_kem_keypairs_before_timing": 1,
+            "signing_keypairs_before_timing": 1,
+            "identity_key_generation_in_timed_samples": False,
         },
-        "kemtls_advantage_ms": round(
-            statistics.mean(pqtls_times) - statistics.mean(kemtls_times), 4
+        "modeled_component_delta_ms": round(
+            statistics.mean(signature_model_times) - statistics.mean(kem_only_times), 4
         ),
     }
+
 
 def benchmark_token_ops(iterations=1000):
     """Benchmark JWT token generation and verification with real PQ signatures."""
@@ -336,7 +312,9 @@ def benchmark_token_ops(iterations=1000):
     # Warmup
     for _ in range(WARMUP):
         r = svc.create_id_token("warmup", "warmup")
-        svc.verify_token(r["token"])
+        verified = svc.verify_token(r["token"])
+        if not isinstance(verified, dict) or verified.get("valid") is not True:
+            raise RuntimeError("Token verification warmup failed")
 
     for _ in range(iterations):
         # Token generation
@@ -350,7 +328,8 @@ def benchmark_token_ops(iterations=1000):
         payload = svc.verify_token(token)
         verify_times.append((time.perf_counter() - t0) * 1000)
 
-        assert payload is not None, "Token verification failed!"
+        if not isinstance(payload, dict) or payload.get("valid") is not True:
+            raise RuntimeError("Token verification failed")
 
     return {
         "iterations": iterations,
@@ -380,20 +359,20 @@ def generate_report():
     print(f"      Mean sign:   {sig_results['signing']['mean_ms']:.3f} ms")
     print(f"      Mean verify: {sig_results['verification']['mean_ms']:.3f} ms")
 
-    print("[3/4] Benchmarking KEMTLS handshake...")
-    handshake_results = benchmark_kemtls_handshake(iterations=1000)
-    print(f"      Mean handshake: {handshake_results['total_handshake']['mean_ms']:.3f} ms")
+    print("[3/5] Benchmarking local KEM + ML-DSA component demonstration...")
+    handshake_results = benchmark_kem_mldsa_signature_demo(iterations=1000)
+    print(f"      Mean component-operation time: {handshake_results['total_operation_time']['mean_ms']:.3f} ms")
 
-    print("[4/4] Benchmarking token operations...")
+    print("[4/5] Benchmarking token operations...")
     token_results = benchmark_token_ops(iterations=1000)
     print(f"      Mean token gen:    {token_results['token_generation']['mean_ms']:.3f} ms")
     print(f"      Mean token verify: {token_results['token_verification']['mean_ms']:.3f} ms")
 
-    print("[5/5] Benchmarking KEMTLS vs PQ-TLS (modelled comparison)...")
+    print("[5/5] Benchmarking KEM-only vs KEM+ML-DSA component model...")
     comparison_results = benchmark_pqtls_emulation(iterations=1000)
-    print(f"      KEMTLS mean:        {comparison_results['kemtls']['mean_ms']:.3f} ms")
-    print(f"      PQ-TLS emulated:    {comparison_results['pqtls_emulated']['mean_ms']:.3f} ms")
-    print(f"      KEMTLS advantage:   {comparison_results['kemtls_advantage_ms']:.3f} ms per handshake")
+    print(f"      KEM-only operations: {comparison_results['kem_only_baseline']['mean_ms']:.3f} ms")
+    print(f"      KEM + Sign/Verify:   {comparison_results['kem_plus_signature_component_model']['mean_ms']:.3f} ms")
+    print(f"      Added Sign/Verify:   {comparison_results['modeled_component_delta_ms']:.3f} ms")
 
     report = {
         "metadata": {
@@ -402,22 +381,21 @@ def generate_report():
             "python_version": platform.python_version(),
             "kem_algorithm": KEM_ALG,
             "sig_algorithm": SIG_ALG,
-            "liboqs_version": "0.15.0",
-            "note": "Primitive and KEMTLS timings use liboqs operations; PQ-TLS is a model, not a live protocol benchmark.",
+            "liboqs_python_version": getattr(oqs, "__version__", "unknown"),
+            "note": "Primitive/component-operation measurements only; no complete KEMTLS, TLS 1.3 or PQ-TLS protocol is benchmarked.",
         },
         "kem_benchmark": kem_results,
         "signature_benchmark": sig_results,
-        "kemtls_handshake_benchmark": handshake_results,
+        "experimental_kem_mldsa_component_demo": handshake_results,
         "token_benchmark": token_results,
         "pqtls_comparison": comparison_results,
         "comparison_notes": {
             "reference": "Schardong et al., Post-Quantum OpenID Connect, IEEE/ACM 2023; "
                          "Wiggers, KEMTLS (IACR 2020/534)",
-            "literature_note": "PQ-TLS (Kyber768+Dilithium3) handshake reported ~4-12ms in literature.",
             "modelled_comparison": (
-                f"MODEL: KEMTLS={comparison_results['kemtls']['mean_ms']:.3f}ms, "
-                f"PQ-TLS(emulated)={comparison_results['pqtls_emulated']['mean_ms']:.3f}ms, "
-                f"modelled difference={comparison_results['kemtls_advantage_ms']:.3f}ms per handshake"
+                f"COMPONENT MODEL ONLY: KEM-only={comparison_results['kem_only_baseline']['mean_ms']:.3f}ms, "
+                f"KEM+ML-DSA={comparison_results['kem_plus_signature_component_model']['mean_ms']:.3f}ms, "
+                f"component delta={comparison_results['modeled_component_delta_ms']:.3f}ms"
             ),
         },
     }
@@ -425,7 +403,7 @@ def generate_report():
     # Also update the legacy report.json for backward compat
     legacy_report = {
         "timings": {
-            "kemtls_handshake": [handshake_results["total_handshake"]["mean_ms"]] * 3,
+            "kem_signature_component_demo": [handshake_results["total_operation_time"]["mean_ms"]] * 3,
             "token_signing": [token_results["token_generation"]["mean_ms"]] * 3,
             "token_verification": [token_results["token_verification"]["mean_ms"]] * 3,
         },
@@ -456,26 +434,21 @@ def generate_report():
     print(f"{'Signature Keygen':<30} {sig_results['keygen']['mean_ms']:<12.3f} {sig_results['keygen']['stdev_ms']:<12.4f} {sig_results['keygen']['count']}")
     print(f"{'Signing':<30} {sig_results['signing']['mean_ms']:<12.3f} {sig_results['signing']['stdev_ms']:<12.4f} {sig_results['signing']['count']}")
     print(f"{'Verification':<30} {sig_results['verification']['mean_ms']:<12.3f} {sig_results['verification']['stdev_ms']:<12.4f} {sig_results['verification']['count']}")
-    print(f"{'Full KEMTLS Handshake':<30} {handshake_results['total_handshake']['mean_ms']:<12.3f} {handshake_results['total_handshake']['stdev_ms']:<12.4f} {handshake_results['total_handshake']['count']}")
+    print(f"{'KEM+ML-DSA local demo':<30} {handshake_results['total_operation_time']['mean_ms']:<12.3f} {handshake_results['total_operation_time']['stdev_ms']:<12.4f} {handshake_results['total_operation_time']['count']}")
     print(f"{'Token Generation':<30} {token_results['token_generation']['mean_ms']:<12.3f} {token_results['token_generation']['stdev_ms']:<12.4f} {token_results['token_generation']['count']}")
     print(f"{'Token Verification':<30} {token_results['token_verification']['mean_ms']:<12.3f} {token_results['token_verification']['stdev_ms']:<12.4f} {token_results['token_verification']['count']}")
     print("=" * 70)
 
-    # ── Modelled KEMTLS vs PQ-TLS comparison table ───────────────────────
+    # ── Component-operation model; not a protocol comparison ─────────────
     print("\n" + "=" * 70)
-    print("KEMTLS vs PQ-TLS (EMULATED) — MODELLED COMPARISON")
+    print("ML-KEM vs ML-KEM + ML-DSA — COMPONENT MODEL ONLY")
     print("=" * 70)
-    print(f"  Method:   {comparison_results['description']}")
+    print(f"  Method: {comparison_results['description']}")
     print(f"  Iterations: {comparison_results['iterations']}")
-    print()
-    print(f"  {'Protocol':<28} {'Mean (ms)':<12} {'Median (ms)':<14} {'Stdev (ms)'}")
-    print("  " + "-" * 60)
-    k = comparison_results['kemtls']
-    p = comparison_results['pqtls_emulated']
-    print(f"  {'KEMTLS (this project)':<28} {k['mean_ms']:<12.3f} {k['median_ms']:<14.3f} {k['stdev_ms']:.4f}")
-    print(f"  {'PQ-TLS (emulated)':<28} {p['mean_ms']:<12.3f} {p['median_ms']:<14.3f} {p['stdev_ms']:.4f}")
-    print()
-    print(f"  ► Modelled additional Sign+Verify overhead: {comparison_results['kemtls_advantage_ms']:.3f} ms per handshake")
+    print(f"  KEM-only mean: {comparison_results['kem_only_baseline']['mean_ms']:.3f} ms")
+    print(f"  KEM + Sign/Verify mean: {comparison_results['kem_plus_signature_component_model']['mean_ms']:.3f} ms")
+    print(f"  Added component operations: {comparison_results['modeled_component_delta_ms']:.3f} ms")
+    print("  These values are not TLS/KEMTLS/PQ-TLS handshake results.")
     print("=" * 70)
 
     return report

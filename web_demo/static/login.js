@@ -1,25 +1,15 @@
 /**
- * QuantumShield  Login Page Logic
- * Orchestrates the OIDC Authorization Code flow over a KEMTLS-secured channel.
+ * QuantumShield experimental browser login flow.
  *
- * BROWSER KEMTLS (Two-round hybrid construction):
- *   Browsers cannot run liboqs (ML-KEM-768) natively. This page uses a
- *   genuine two-round protocol:
- *     Round 1: POST /kemtls/browser-handshake
- *       Server generates an ephemeral ML-KEM-768 keypair, returns
- *       server_kem_pk + pk_nonce. Private key stored server-side (60s TTL).
- *     Round 2: POST /kemtls/browser-encap-proxy
- *       Server uses a SEPARATE KEM instance to encapsulate against server_kem_pk
- *       (proxy for the browser's KEM step), then decapsulates with the stored
- *       private key. Session key = HKDF-SHA256(ML-KEM-768 shared secret).
- *       Delivered to browser wrapped with ECDH P-256 + AES-256-GCM.
+ * The browser does NOT perform ML-KEM encapsulation and this is NOT a
+ * standards-compliant KEMTLS handshake. The server creates a demonstration
+ * key using a local ML-KEM primitive and wraps it to the browser with P-256
+ * ECDH. This browser key-delivery leg relies on classical cryptography and
+ * must only be used behind standard HTTPS/TLS.
  *
- *   ALL OIDC payloads (authorize + token) are encrypted with the ML-KEM-768-derived
- *   session key  post-quantum at the session layer.
- *   ECDH P-256 is used ONLY for one-time key delivery, not OIDC data.
- *
- * Full programmatic ML-KEM-768 (TCP PATH  no wrapping needed):
- *   kemtls_http_adapter.py / kemtls_client_tcp.py + kemtls_server_tcp.py
+ * After credential submission, the backend uses the separate experimental
+ * native TCP pinned-key/Finished-MAC prototype. That prototype is not an
+ * independently reviewed or standards-compliant TLS replacement.
  */
 
 // ── Theme ──────────────────────────────────────────────
@@ -182,9 +172,10 @@ async function handleLogin(e) {
     document.getElementById('tokenDisplay').classList.remove('visible');
 
     try {
-        // ── KEMTLS Browser-Side Handshake ────────────────
-        // We perform a hybrid KEMTLS handshake to wrap a real Post-Quantum session key
-        // inside an ECDH (P-256) delivery envelope.
+        // ── Experimental hybrid browser key-delivery flow ────────────────
+        // This browser path uses classical ECDH P-256 to wrap an ML-KEM-derived
+        // session key. It is not a fully post-quantum browser handshake. Keep
+        // HTTPS enabled and do not describe this UI path as pure KEMTLS.
 
         // 1. Generate ephemeral P-256 keys for the 'First Mile'
         const browserKeys = await crypto.subtle.generateKey(
@@ -211,14 +202,17 @@ async function handleLogin(e) {
             { name: 'ECDH', public: serverPub },
             browserKeys.privateKey, 256
         );
-        const wrapKeyRaw = await hkdfDerive(new Uint8Array(ecdhSecret), null, "p256-kemtls-wrap");
+        const wrapKeyRaw = await hkdfDerive(
+            new Uint8Array(ecdhSecret), null,
+            "quantumshield browser p256 key wrapper v1"
+        );
         const wrapKey = await importAESKey(wrapKeyRaw);
 
-        // 4. Unwrap the REAL ML-KEM-768 derived session key
+        // 4. Unwrap the server-generated demonstration key (not a browser ML-KEM shared secret).
         const pqKeyRaw = await aesGcmDecrypt(wrapKeyRaw, hexToBytes(hsData.wrapped_pq_key));
         const pqKey = await importAESKey(pqKeyRaw);
 
-        // 5. Encrypt credentials with the Post-Quantum session key
+        // 5. Encrypt credentials with the wrapped demonstration key. HTTPS remains required.
         const encBytes = await encryptPayload(pqKey, { username, password });
 
         // ── KEMTLS TCP Bridge Authentication ────────────────
@@ -229,29 +223,27 @@ async function handleLogin(e) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 session_id: hsData.session_id,
-                encrypted_credentials: encBytes,
-                pk_nonce: hsData.pk_nonce,
-                kem_ciphertext: hsData.kem_ciphertext // Large hex blob visible to MITM
+                encrypted_credentials: encBytes
             })
         });
 
         // ── Animate KEMTLS Handshake Steps ────────────────
         await sleep(200);
-        await activateStep(1, { duration_ms: 2, data: { 'Keys': 'Kyber768 + Dilithium3' } });
+        await activateStep(1, { duration_ms: 2, data: { 'Key delivery': 'Server-generated demonstration key wrapped using P-256 ECDH; HTTPS required' } });
         await sleep(300); await completeStep(1);
 
-        await activateStep(2, { duration_ms: 5, data: { 'Action': 'Hybrid P-256 Encap' } });
+        await activateStep(2, { duration_ms: 5, data: { 'Action': 'Browser P-256 ECDH key wrapping' } });
         await sleep(300); await completeStep(2);
 
-        await activateStep(3, { duration_ms: 3, data: { 'Action': 'PQ Session Key Unwrapped' } });
+        await activateStep(3, { duration_ms: 3, data: { 'Action': 'Demonstration key unwrapped using P-256 ECDH' } });
         await sleep(200); await completeStep(3);
 
-        await activateStep(4, { duration_ms: 12, data: { 'Action': 'Credential Encryption' } });
+        await activateStep(4, { duration_ms: 12, data: { 'Action': 'AES-GCM credential encryption; HTTPS still required' } });
         await sleep(200); await completeStep(4);
 
         await sleep(200); await completeStep(4);
 
-        await activateStep(5, { duration_ms: 3, data: { 'Action': 'Client Verification' } });
+        await activateStep(5, { duration_ms: 3, data: { 'Action': 'Browser key-delivery completed; not a PQ peer-authentication proof' } });
         await sleep(200); await completeStep(5);
 
         // ── Await Backend Response ────────────────
@@ -286,7 +278,8 @@ async function handleLogin(e) {
             data: {
                 'Status': 'Authenticated (TCP Bridge)',
                 'KEM': 'ML-KEM-768 (FIPS 203)',
-                'Handshake Auth': 'Implicit via ML-KEM-768 decapsulation (no signature)',
+                'Browser key delivery': 'ECDH P-256 wrapper (classical component)',
+                'Backend TCP prototype': 'Pinned ML-KEM server key + transcript-bound Finished MAC; experimental',
                 'Token Signing': 'ML-DSA-65 (FIPS 204) — OIDC JWT only, post-handshake',
             }
         });
@@ -295,12 +288,12 @@ async function handleLogin(e) {
         // ── Summary ────────────────────────────────────────────────────────
         await sleep(200);
         document.getElementById('summaryGrid').innerHTML = `
-            <div class="summary-item"><div class="summary-label">Protocol</div><div class="summary-value">TCP KEMTLS + OIDC</div></div>
+            <div class="summary-item"><div class="summary-label">Protocol</div><div class="summary-value">Hybrid browser delivery + TCP OIDC bridge</div></div>
             <div class="summary-item"><div class="summary-label">KEM Algorithm</div><div class="summary-value">ML-KEM-768 (FIPS 203)</div></div>
-            <div class="summary-item"><div class="summary-label">Handshake Auth</div><div class="summary-value">Implicit · ML-KEM-768 decapsulation</div></div>
+            <div class="summary-item"><div class="summary-label">Key delivery</div><div class="summary-value">P-256 ECDH wrapper + ML-KEM-derived key</div></div>
             <div class="summary-item"><div class="summary-label">Token Signing</div><div class="summary-value">ML-DSA-65 (FIPS 204) · OIDC JWT</div></div>
             <div class="summary-item"><div class="summary-label">Transport</div><div class="summary-value">Backend TCP Socket</div></div>
-            <div class="summary-item"><div class="summary-label">Status</div><div class="summary-value" style="color:#10b981">Secure Session Established</div></div>
+            <div class="summary-item"><div class="summary-label">Status</div><div class="summary-value" style="color:#10b981">Experimental session established</div></div>
 
         `;
         document.getElementById('flowSummary').classList.add('visible');

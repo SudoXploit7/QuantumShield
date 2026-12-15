@@ -1,11 +1,10 @@
 """
-QuantumShield Demo Flow — Automated End-to-End Demonstration
+QuantumShield Experimental Demonstration Flow.
 
-Runs the complete demo pipeline:
-  1. KEMTLS Protocol Test (real crypto)
-  2. OIDC Client Flow (authorize → token → userinfo over KEMTLS)
-  3. TLS vs KEMTLS Benchmark Comparison
-  4. Summary Report
+Runs local cryptographic component demonstrations, an optionally configured
+TCP OIDC integration flow, and primitive/component benchmarks. It does not
+claim to benchmark or implement a complete standards-compliant KEMTLS/TLS
+protocol.
 
 Usage:
     # First start the server:
@@ -56,10 +55,11 @@ def run_kemtls_protocol_test():
         result = engine.perform_handshake()
         dt = (time.perf_counter() - t0) * 1000
 
-        print(f"  [OK] KEMTLS handshake: {dt:.2f} ms")
+        print(f"  [OK] Local ML-KEM key-agreement demonstration: {dt:.2f} ms")
         print(f"  [OK] KEM:  {KEM_ALG}")
         print(f"  [OK] SIG:  {SIG_ALG}")
-        print(f"  [OK] Shared secret:  {len(result.get('shared_secret', ''))} chars")
+        print(f"  [OK] Finished MAC:    NOT IMPLEMENTED in this local demonstration")
+        print(f"  [OK] Remote peer authentication: NOT ESTABLISHED by this function")
 
         # Token service test
         svc = PQTokenService()
@@ -125,11 +125,25 @@ def run_kemtls_tcp_oidc_demo():
             print("  [FAIL] Could not connect. Ensure `python web_demo/server.py` is running.")
             return False
 
-        auth_resp = client.authorize(username="admin", password="quantum123", client_id="tcp_test_client")
+        username = os.environ.get("QUANTUMSHIELD_DEMO_USERNAME", "").strip()
+        password = os.environ.get("QUANTUMSHIELD_DEMO_PASSWORD", "")
+        if not username or not password:
+            print("  [SKIP] Set QUANTUMSHIELD_DEMO_USERNAME and QUANTUMSHIELD_DEMO_PASSWORD to run the authenticated OIDC demo.")
+            return False
+
+        auth_resp = client.authorize(
+            username=username,
+            password=password,
+            client_id="tcp_test_client",
+        )
         
         if auth_resp.get('status') == 'success':
             print("  [INFO] Sending standard HTTP POST to /oidc/token over KEMTLS tunnel...")
-            tok_resp = client.get_token(auth_code=auth_resp['auth_code'], username="admin", client_id="tcp_test_client")
+            tok_resp = client.get_token(
+                auth_code=auth_resp['auth_code'],
+                username=username,
+                client_id="tcp_test_client",
+            )
             if tok_resp.get('status') == 'success':
                 print("  [OK] Natively transmitted and received raw HTTP OIDC payloads over KEMTLS!")
                 return True
@@ -143,24 +157,17 @@ def run_kemtls_tcp_oidc_demo():
         return False
 
 
-def run_benchmark_comparison():
-    """Step 4: TLS vs KEMTLS Benchmark."""
-    print_banner("STEP 4: TLS vs KEMTLS Benchmark")
+def run_component_benchmarks():
+    """Step 4: Primitive/component benchmarks only; no protocol comparison."""
+    print_banner("STEP 4: Primitive and Component Benchmarks")
     try:
-        from benchmark.benchmark_compare import run_full_comparison
-        result = run_full_comparison(iterations=20)  # fewer iterations for demo
-
-        csv_path = os.path.join("benchmark", "benchmark_results.csv")
-        json_path = os.path.join("benchmark", "benchmark_comparison.json")
-
-        if os.path.exists(csv_path):
-            print(f"  [OK] CSV report: {csv_path}")
-        if os.path.exists(json_path):
-            print(f"  [OK] JSON report: {json_path}")
-
-        return True
-    except Exception as e:
-        print(f"  [FAIL] Benchmark comparison: {e}")
+        from metrics.benchmark import generate_report
+        report = generate_report()
+        print("  [OK] Generated primitive/component JSON report.")
+        print("  [INFO] No TLS/KEMTLS or PQ-TLS protocol comparison was performed.")
+        return bool(report)
+    except Exception as exc:
+        print(f"  [FAIL] Component benchmark: {exc}")
         return False
 
 
@@ -199,9 +206,9 @@ def run_pq_jwt_test():
 
 
 def main():
-    print_banner("QuantumShield — Post-Quantum OIDC Demo Flow", "█")
+    print_banner("QuantumShield — Experimental OIDC Demo Flow", "█")
     print(f"\n  Time: {time.strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f"  Mode: Full demonstration with real post-quantum cryptography\n")
+    print(f"  Mode: Experimental demonstrations; not a production TLS replacement\n")
 
     results = {}
     total_start = time.perf_counter()
@@ -216,7 +223,7 @@ def main():
     results["kemtls_native_http"] = run_kemtls_tcp_oidc_demo()
 
     # Step 4: Benchmark
-    results["benchmark"] = run_benchmark_comparison()
+    results["component_benchmark"] = run_component_benchmarks()
 
     # Step 5: PQ JWT Module
     results["pq_jwt"] = run_pq_jwt_test()

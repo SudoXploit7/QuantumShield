@@ -1,21 +1,22 @@
 """
-Real Post-Quantum Cryptographic Primitives for KEMTLS + OIDC.
+Post-quantum cryptographic primitive demonstrations and an experimental OIDC token service.
 
-This module uses liboqs (Open Quantum Safe) for REAL:
-  - ML-KEM-768 (Kyber768) KEM  (key encapsulation)
-  - ML-DSA-65  (Dilithium3) digital signatures
-  - ML-KEM key-exchange demonstration (not a complete authenticated KEMTLS implementation)
-  - PQ-JWT token service (OIDC-compatible ID Tokens)
-
-NO SIMULATION — All cryptographic operations are performed by
-NIST-standardized post-quantum algorithms via liboqs.
+This module uses liboqs ML-KEM-768 and ML-DSA-65 primitives. RealKEMTLS is a
+local component demonstration only: it does not implement a peer-to-peer
+Finished exchange or authenticate a remote peer. PQTokenService is a separate
+ML-DSA-signed token component. This module is not a standards-compliant
+KEMTLS/TLS implementation or a production identity provider.
 """
 
 import hashlib
+import hmac
 import json
 import base64
 import os
+import stat
+import tempfile
 import time
+from pathlib import Path
 from datetime import datetime
 
 import oqs
@@ -49,7 +50,7 @@ def _b64url_decode(s: str) -> bytes:
 
 
 # ═══════════════════════════════════════════════════════════════════════
-#  Real KEMTLS Handshake (using liboqs)
+#  Local ML-KEM component demonstration (using liboqs)
 # ═══════════════════════════════════════════════════════════════════════
 
 class RealKEMTLS:
@@ -64,7 +65,7 @@ class RealKEMTLS:
     """
 
     def __init__(self):
-        # KEMTLS: The server's identity is its long-term KEM key (Wiggers §3)
+        # Local demonstration key only; this public key is not an authenticated server identity.
         self._kem = oqs.KeyEncapsulation(KEM_ALG)
         self.kem_pk = self._kem.generate_keypair()  # Long-term KEM pk
 
@@ -82,18 +83,18 @@ class RealKEMTLS:
         client_random = os.urandom(32)
         server_random = os.urandom(32)
 
-        # ── Step 1: ServerHello ────────────────────────────────────
+        # ── Step 1: Local KEM key generation ──────────────────────
         t0 = time.perf_counter()
         kem_pk_hex = self.kem_pk.hex()
         step1_time = (time.perf_counter() - t0) * 1000
         steps.append({
             "step": 1,
-            "name": "ServerHello",
+            "name": "LocalKEMKeyGeneration",
             "description": (
-                f"Server sends its long-term KEM public key ({KEM_ALG}) — "
-                "this serves as the server's cryptographic identity."
+                f"Local demonstration generates an ML-KEM public key ({KEM_ALG}); "
+                "the key is not independently pinned and does not authenticate a server."
             ),
-            "direction": "server -> client",
+            "direction": "local demonstration",
             "duration_ms": round(step1_time, 3),
             "data": {
                 "kem_algorithm": KEM_ALG,
@@ -101,22 +102,22 @@ class RealKEMTLS:
                 "kem_pk_preview": kem_pk_hex[:48],
                 "client_random": client_random.hex()[:32],
                 "server_random": server_random.hex()[:32],
-                "auth_note": "Post-Quantum TLS WITHOUT Signatures (Wiggers 2020)",
+                "auth_note": "Local ML-KEM component demonstration only; no remote server identity authenticated",
             }
         })
 
-        # ── Step 2: ClientKEMEncap ────────────────────────────────
+        # ── Step 2: Local KEM encapsulation ──────────────────────
         t0 = time.perf_counter()
         client_kem = oqs.KeyEncapsulation(KEM_ALG)
         ciphertext, shared_secret_client = client_kem.encap_secret(self.kem_pk)
         step2_time = (time.perf_counter() - t0) * 1000
         steps.append({
             "step": 2,
-            "name": "ClientKEMEncap",
+            "name": "LocalKEMEncapsulation",
             "description": (
-                f"Client encapsulates shared secret using server's long-term {KEM_ALG} public key"
+                f"Local demonstration encapsulates using its locally generated {KEM_ALG} public key"
             ),
-            "direction": "client -> server",
+            "direction": "local demonstration",
             "duration_ms": round(step2_time, 3),
             "data": {
                 "operation": "KEM Encapsulation (REAL)",
@@ -127,7 +128,7 @@ class RealKEMTLS:
             }
         })
 
-        # ── Step 3: ServerKEMDecap & Finished ─────────────────────
+        # ── Step 3: Local KEM decapsulation and secret comparison ──
         t0 = time.perf_counter()
         shared_secret_server = self._kem.decap_secret(ciphertext)
         
@@ -143,13 +144,13 @@ class RealKEMTLS:
         
         steps.append({
             "step": 3,
-            "name": "ServerDecap (local demonstration)",
+            "name": "LocalKEMDecapsulation",
             "description": (
                 "The local demonstration decapsulates the ciphertext and "
                 "compares the client-side and server-side shared secrets. "
                 "No Finished message is sent to or verified by an independent peer."
             ),
-            "direction": "server -> client",
+            "direction": "local demonstration",
             "duration_ms": round(step3_time, 3),
             "data": {
                 "operation": "KEM Decapsulation (REAL; local demonstration only)",
@@ -230,9 +231,9 @@ class RealKEMTLS:
         step5_time = (time.perf_counter() - t0) * 1000
         steps.append({
             "step": 5,
-            "name": "ServerAuthEncap",
-            "description": "Server encapsulates shared secret using client's KEM public key",
-            "direction": "server → client",
+            "name": "LocalPeerKeyAgreementDemo",
+            "description": "The local demonstration encapsulates to a locally generated client key; this does not authenticate a remote client.",
+            "direction": "local demonstration",
             "duration_ms": round(step5_time, 3),
             "data": {
                 "operation": "Mutual Auth Encapsulation (REAL)",
@@ -286,23 +287,192 @@ class RealKEMTLS:
         }
 
 
+
+
+class _TokenKeyFileLock:
+    """Cross-platform exclusive lock for token key creation/loading."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.handle = None
+
+    def __enter__(self):
+        fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
+        self.handle = os.fdopen(fd, "r+b", buffering=0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.handle.seek(0, os.SEEK_END)
+                if self.handle.tell() == 0:
+                    self.handle.write(b"0")
+                self.handle.seek(0)
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            self.handle.close()
+            self.handle = None
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.handle is not None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    self.handle.seek(0)
+                    msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                self.handle.close()
+                self.handle = None
+
 # ═══════════════════════════════════════════════════════════════════════
 #  PQ Token Service (OIDC-compatible JWT with REAL signatures)
 # ═══════════════════════════════════════════════════════════════════════
 
 class PQTokenService:
-    """
-    Issues JWTs signed with REAL ML-DSA-65 (Dilithium3) signatures.
+    """Issue ML-DSA-signed tokens with a persistent signing identity.
+
+    Set QUANTUMSHIELD_TOKEN_SIGNING_KEY_FILE to a file on persistent private
+    storage in hosted deployments. The file contains ML-DSA and ML-KEM private
+    key material; it must never be committed to Git or exposed to clients.
     """
 
-    def __init__(self, issuer: str = "https://quantumshield.local"):
+    def __init__(
+        self,
+        issuer: str = "https://quantumshield.local",
+        key_file: str | os.PathLike[str] | None = None,
+    ):
         self.issuer = issuer
-        self._sig = oqs.Signature(SIG_ALG)
-        self.sig_pk = self._sig.generate_keypair()
-        self.sig_pk_id = os.urandom(8).hex()
-        self._kem = oqs.KeyEncapsulation(KEM_ALG)
-        self._kem_pk = self._kem.generate_keypair()
         self._jwt_alg = "ML-DSA-65"
+        configured = os.environ.get("QUANTUMSHIELD_TOKEN_SIGNING_KEY_FILE", "").strip()
+        selected = key_file or configured or str(
+            Path.home() / ".quantumshield" / "oidc_token_signing_keys.json"
+        )
+        self.key_file = Path(selected).expanduser().absolute()
+        repository_root = Path(__file__).resolve().parents[1]
+        try:
+            self.key_file.relative_to(repository_root)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError(
+                "OIDC token-signing private keys must be stored outside the Git repository"
+            )
+
+        self.key_file.parent.mkdir(parents=True, exist_ok=True)
+        if self.key_file.is_symlink():
+            raise RuntimeError("OIDC token-signing key path must not be a symbolic link")
+        if os.name != "nt":
+            os.chmod(self.key_file.parent, 0o700)
+
+        lock_path = self.key_file.with_suffix(self.key_file.suffix + ".lock")
+        with _TokenKeyFileLock(lock_path):
+            if self.key_file.exists():
+                self._sig, self.sig_pk, self._kem, self._kem_pk = self._load_keys()
+            else:
+                self._sig, self.sig_pk, self._kem, self._kem_pk = self._create_keys()
+
+        # A deterministic KID ensures that JWT headers and JWKS remain stable
+        # across server restarts while the same private key is retained.
+        self.sig_pk_id = hashlib.sha256(self.sig_pk).hexdigest()[:16]
+
+    def _write_key_file(self, payload: dict) -> None:
+        encoded = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+        fd, temp_name = tempfile.mkstemp(
+            prefix=self.key_file.name + ".", suffix=".tmp", dir=str(self.key_file.parent)
+        )
+        temp_path = Path(temp_name)
+        try:
+            if os.name != "nt":
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_path, self.key_file)
+            if os.name != "nt":
+                os.chmod(self.key_file, 0o600)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            temp_path.unlink(missing_ok=True)
+            raise
+
+    def _create_keys(self):
+        signer = oqs.Signature(SIG_ALG)
+        sig_public = signer.generate_keypair()
+        sig_secret = signer.export_secret_key()
+        kem = oqs.KeyEncapsulation(KEM_ALG)
+        kem_public = kem.generate_keypair()
+        kem_secret = kem.export_secret_key()
+
+        if not sig_public or not sig_secret or not kem_public or not kem_secret:
+            raise RuntimeError("liboqs did not return a complete OIDC signing/KEM key pair")
+
+        payload = {
+            "format_version": 1,
+            "signature_algorithm": SIG_ALG,
+            "signature_public_key_hex": sig_public.hex(),
+            "signature_secret_key_hex": sig_secret.hex(),
+            "kem_algorithm": KEM_ALG,
+            "kem_public_key_hex": kem_public.hex(),
+            "kem_secret_key_hex": kem_secret.hex(),
+        }
+        self._write_key_file(payload)
+        return signer, sig_public, kem, kem_public
+
+    def _load_keys(self):
+        if self.key_file.is_symlink() or not self.key_file.is_file():
+            raise RuntimeError("OIDC token-signing key path must be a regular non-symlink file")
+        if os.name != "nt":
+            os.chmod(self.key_file, 0o600)
+            mode = stat.S_IMODE(self.key_file.stat().st_mode)
+            if mode & 0o077:
+                raise RuntimeError("OIDC token-signing key file permissions must be 0600")
+
+        try:
+            payload = json.loads(self.key_file.read_text(encoding="utf-8"))
+            if payload.get("format_version") != 1:
+                raise ValueError("unsupported key-file format")
+            if payload.get("signature_algorithm") != SIG_ALG:
+                raise ValueError("signature algorithm does not match this installation")
+            sig_public = bytes.fromhex(payload["signature_public_key_hex"])
+            sig_secret = bytes.fromhex(payload["signature_secret_key_hex"])
+            if payload.get("kem_algorithm") != KEM_ALG:
+                raise ValueError("KEM algorithm does not match this installation")
+            kem_public = bytes.fromhex(payload["kem_public_key_hex"])
+            kem_secret = bytes.fromhex(payload["kem_secret_key_hex"])
+        except Exception as exc:
+            raise RuntimeError(f"Unable to load OIDC token-signing key file: {exc}") from exc
+
+        if not all((sig_public, sig_secret, kem_public, kem_secret)):
+            raise RuntimeError("OIDC token-signing key file contains an empty key")
+
+        signer = oqs.Signature(SIG_ALG, secret_key=sig_secret)
+        challenge = b"QuantumShield OIDC token-signing key self-test v1"
+        signature = signer.sign(challenge)
+        sig_verifier = oqs.Signature(SIG_ALG)
+        if not sig_verifier.verify(challenge, signature, sig_public):
+            raise RuntimeError("Stored ML-DSA token key pair failed self-test")
+
+        kem = oqs.KeyEncapsulation(KEM_ALG, secret_key=kem_secret)
+        probe = oqs.KeyEncapsulation(KEM_ALG)
+        try:
+            ciphertext, probe_secret = probe.encap_secret(kem_public)
+            stored_secret = kem.decap_secret(ciphertext)
+            if not hmac.compare_digest(probe_secret, stored_secret):
+                raise RuntimeError("Stored OIDC KEM public/private key pair failed self-test")
+        finally:
+            probe.free()
+
+        return signer, sig_public, kem, kem_public
 
     def _sign(self, data: bytes) -> bytes:
         return self._sig.sign(data)
@@ -352,13 +522,68 @@ class PQTokenService:
         }
 
     def verify_token(self, token: str) -> dict:
+        """Verify this service's ML-DSA JWT and its required issuer/time claims."""
         try:
-            parts = token.split("."); signing_input = f"{parts[0]}.{parts[1]}"; signature_bytes = _b64url_decode(parts[2])
-            if not self._verify(signing_input.encode(), signature_bytes): return {"valid": False}
+            if not isinstance(token, str) or len(token) > 131072:
+                return {"valid": False}
+            parts = token.split(".")
+            if len(parts) != 3 or not all(parts):
+                return {"valid": False}
+
+            header = json.loads(_b64url_decode(parts[0]))
             payload = json.loads(_b64url_decode(parts[1]))
-            if payload.get("exp", 0) < time.time(): return {"valid": False}
-            payload["valid"] = True; return payload
-        except: return {"valid": False}
+            if not isinstance(header, dict) or not isinstance(payload, dict):
+                return {"valid": False}
+            if header.get("alg") != self._jwt_alg or header.get("kid") != self.sig_pk_id:
+                return {"valid": False}
+            if header.get("typ") not in {"JWT", "at+jwt"}:
+                return {"valid": False}
+
+            signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+            signature_bytes = _b64url_decode(parts[2])
+            if not self._verify(signing_input, signature_bytes):
+                return {"valid": False}
+
+            now = int(time.time())
+            issued_at = payload.get("iat")
+            expires_at = payload.get("exp")
+            if payload.get("iss") != self.issuer:
+                return {"valid": False}
+            if not isinstance(payload.get("sub"), str) or not payload["sub"]:
+                return {"valid": False}
+            if isinstance(issued_at, bool) or not isinstance(issued_at, int):
+                return {"valid": False}
+            if isinstance(expires_at, bool) or not isinstance(expires_at, int):
+                return {"valid": False}
+            if issued_at > now + 60 or expires_at <= now or expires_at <= issued_at:
+                return {"valid": False}
+
+            payload["valid"] = True
+            return payload
+        except (ValueError, TypeError, KeyError, UnicodeDecodeError, json.JSONDecodeError):
+            return {"valid": False}
+        except Exception:
+            return {"valid": False}
+
+    def verify_access_token(self, token: str) -> dict:
+        """Verify an ML-DSA access token, rejecting ID tokens and other JWT types."""
+        claims = self.verify_token(token)
+        if not isinstance(claims, dict) or claims.get("valid") is not True:
+            return {"valid": False}
+        try:
+            parts = token.split(".")
+            header = json.loads(_b64url_decode(parts[0]))
+        except Exception:
+            return {"valid": False}
+        if not isinstance(header, dict) or header.get("typ") != "at+jwt":
+            return {"valid": False}
+        scope = claims.get("scope")
+        token_id = claims.get("jti")
+        if not isinstance(scope, str) or "openid" not in scope.split():
+            return {"valid": False}
+        if not isinstance(token_id, str) or len(token_id) < 16:
+            return {"valid": False}
+        return claims
 
     def sign_document(self, payload_dict: dict) -> dict:
         protected = {"alg": self._jwt_alg, "kid": self.sig_pk_id}; p_base64 = _b64url(json.dumps(protected).encode())

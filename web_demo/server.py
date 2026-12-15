@@ -47,6 +47,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # PQ crypto — REAL liboqs (required)
 from web_demo.pq_crypto_real import RealKEMTLS as KEMTLSEngine, PQTokenService, KEM_ALG, SIG_ALG
+from web_demo.oidc_security import (
+    validate_authorization_request,
+    validate_code_redemption,
+    reserve_nonce_once,
+)
 _REAL_PQ_CRYPTO = True
 print(f"[CRYPTO] Using REAL post-quantum cryptography: {KEM_ALG} + {SIG_ALG}")
 
@@ -64,8 +69,66 @@ except ImportError:
 
 BASE = "http://localhost:8000"
 
+def _load_or_create_flask_session_secret() -> str:
+    """Load a stable Flask session secret from an env var or private file.
+
+    In hosted deployment, prefer QUANTUMSHIELD_FLASK_SECRET_KEY set as a
+    Render secret. For local development, a 0600 file is created under the
+    user's home directory. Never store this file in the repository.
+    """
+    configured_secret = os.environ.get("QUANTUMSHIELD_FLASK_SECRET_KEY", "").strip()
+    if configured_secret:
+        if len(configured_secret.encode("utf-8")) < 32:
+            raise RuntimeError("QUANTUMSHIELD_FLASK_SECRET_KEY must be at least 32 bytes")
+        return configured_secret
+
+    configured_path = os.environ.get("QUANTUMSHIELD_FLASK_SECRET_KEY_FILE", "").strip()
+    key_path = os.path.abspath(os.path.expanduser(
+        configured_path or os.path.join(os.path.expanduser("~"), ".quantumshield", "flask_session_secret.key")
+    ))
+    repo_root = os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    real_key_path = os.path.realpath(key_path)
+    try:
+        inside_repository = os.path.commonpath([real_key_path, repo_root]) == repo_root
+    except ValueError:  # Different Windows drives cannot share a common path.
+        inside_repository = False
+    if inside_repository:
+        raise RuntimeError("Flask session secret must be stored outside the Git repository")
+    os.makedirs(os.path.dirname(key_path), mode=0o700, exist_ok=True)
+
+    if os.path.exists(key_path):
+        if os.path.islink(key_path) or not os.path.isfile(key_path):
+            raise RuntimeError("Flask session secret path must be a regular file")
+        if os.name != "nt":
+            os.chmod(key_path, 0o600)
+        with open(key_path, "rb") as handle:
+            secret = handle.read()
+        if len(secret) < 32:
+            raise RuntimeError("Flask session secret file is invalid or too short")
+        return secret.hex()
+
+    secret = os.urandom(32)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(key_path, flags, 0o600)
+    except FileExistsError:
+        with open(key_path, "rb") as handle:
+            existing = handle.read()
+        if len(existing) < 32:
+            raise RuntimeError("Concurrent Flask session secret creation produced an invalid file")
+        return existing.hex()
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(secret)
+        handle.flush()
+        os.fsync(handle.fileno())
+    if os.name != "nt":
+        os.chmod(key_path, 0o600)
+    return secret.hex()
+
+
 app = Flask(__name__, template_folder="templates", static_folder="static")
-app.secret_key = os.urandom(32)  # session encryption key
+app.config["MAX_CONTENT_LENGTH"] = 1_048_576
+app.secret_key = _load_or_create_flask_session_secret()
 
 # ── Secure Session Cookie Configuration ─────────────────────────────
 # SESSION_COOKIE_SECURE = False in dev so Flask sets cookies over plain HTTP.
@@ -96,7 +159,8 @@ def _log_exception(e):
         return e
     _tb.print_exc()
     from flask import jsonify as _jsonify
-    return _jsonify({'error': 'internal_server_error', 'message': str(e)}), 500
+    app.logger.exception("Unhandled application exception")
+    return _jsonify({'error': 'internal_server_error', 'message': 'An internal error occurred'}), 500
 
 # ── Session Configuration ────────────────────────────────────────────
 SESSION_TIMEOUT = 900  # 15 minutes of inactivity
@@ -119,76 +183,83 @@ token_service = PQTokenService(issuer="https://quantumshield.local")
 
 
 def _load_or_create_handshake_signer():
-    """Load a persistent ML-DSA handshake signing key, or create it once.
+    """Load or create the persistent ML-DSA HTTP-handshake identity key.
 
-    The private key is stored outside the repository by default, with owner-only
-    permissions on POSIX systems. For hosted deployments, set
-    QUANTUMSHIELD_HANDSHAKE_KEY_FILE to a path on a persistent private volume.
-    Never commit this file or expose its contents.
+    The private key must be stored outside the repository on private persistent
+    storage. File-backed identity is suitable for this single-worker prototype;
+    production deployments should use a managed key store/HSM and an
+    independently reviewed authentication protocol.
     """
     import oqs as _oqs
 
-    default_key_dir = os.path.join(os.path.expanduser("~"), ".quantumshield")
     default_key_file = os.path.join(
-        default_key_dir, "kemtls_handshake_mldsa_key.json"
+        os.path.expanduser("~"), ".quantumshield", "kemtls_handshake_mldsa_key.json"
     )
-    configured_key_file = os.environ.get(
-        "QUANTUMSHIELD_HANDSHAKE_KEY_FILE", ""
-    ).strip()
+    configured_key_file = os.environ.get("QUANTUMSHIELD_HANDSHAKE_KEY_FILE", "").strip()
     key_file = os.path.abspath(
         os.path.expanduser(configured_key_file or default_key_file)
     )
     key_dir = os.path.dirname(key_file)
+    repo_root = os.path.realpath(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    )
+    real_key_file = os.path.realpath(key_file)
+    try:
+        if os.path.commonpath([real_key_file, repo_root]) == repo_root:
+            raise RuntimeError(
+                "HTTP handshake private key must be stored outside the Git repository"
+            )
+    except ValueError:
+        # Different Windows drives cannot share a common path.
+        pass
+
     os.makedirs(key_dir, mode=0o700, exist_ok=True)
+    if os.path.islink(key_file):
+        raise RuntimeError("HTTP handshake key path must not be a symbolic link")
 
     def _load_key_file():
-        with open(key_file, "r", encoding="utf-8") as handle:
-            stored = json.load(handle)
-
-        if stored.get("algorithm") != SIG_ALG:
-            raise RuntimeError(
-                "Stored KEMTLS signing key algorithm does not match configured SIG_ALG"
-            )
-
+        if os.path.islink(key_file) or not os.path.isfile(key_file):
+            raise RuntimeError("HTTP handshake key must be a regular non-symlink file")
+        if os.path.getsize(key_file) > 1_000_000:
+            raise RuntimeError("HTTP handshake key file is unexpectedly large")
+        if os.name != "nt":
+            os.chmod(key_file, 0o600)
+            mode = stat.S_IMODE(os.stat(key_file).st_mode)
+            if mode & 0o077:
+                raise RuntimeError("HTTP handshake key file permissions must be 0600")
         try:
+            with open(key_file, "r", encoding="utf-8") as handle:
+                stored = json.load(handle)
+            if not isinstance(stored, dict) or stored.get("algorithm") != SIG_ALG:
+                raise ValueError("stored algorithm does not match configured SIG_ALG")
             secret_key = bytes.fromhex(stored["secret_key_hex"])
             public_key = bytes.fromhex(stored["public_key_hex"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError("Stored KEMTLS signing-key file is invalid") from exc
-
+        except Exception as exc:
+            raise RuntimeError(f"Stored HTTP handshake key file is invalid: {exc}") from exc
         if not secret_key or not public_key:
-            raise RuntimeError("Stored KEMTLS signing key is empty")
+            raise RuntimeError("Stored HTTP handshake key is empty")
 
         signer = _oqs.Signature(SIG_ALG, secret_key=secret_key)
-
-        # Verify the key pair before accepting it. This prevents a mismatched or
-        # corrupted public/private key file from being used by the endpoint.
-        challenge = b"QuantumShield KEMTLS handshake signing-key self-test v1"
-        test_signature = signer.sign(challenge)
+        challenge = b"QuantumShield HTTP handshake signing-key self-test v1"
+        signature = signer.sign(challenge)
         verifier = _oqs.Signature(SIG_ALG)
-        if not verifier.verify(challenge, test_signature, public_key):
-            raise RuntimeError("Stored KEMTLS ML-DSA key pair failed self-test")
-
+        if not verifier.verify(challenge, signature, public_key):
+            raise RuntimeError("Stored HTTP handshake ML-DSA key pair failed self-test")
         return signer, public_key
 
     if os.path.exists(key_file):
-        if os.name != "nt":
-            current_mode = stat.S_IMODE(os.stat(key_file).st_mode)
-            if current_mode & 0o077:
-                os.chmod(key_file, 0o600)
         return _load_key_file()
 
-    # Create the key only once. Exclusive creation prevents silently replacing
-    # an existing identity key if two server processes start together.
     signer = _oqs.Signature(SIG_ALG)
     public_key = signer.generate_keypair()
     secret_key = signer.export_secret_key()
+    if not public_key or not secret_key:
+        raise RuntimeError("liboqs did not generate a complete HTTP handshake signing key")
     stored = {
         "algorithm": SIG_ALG,
         "public_key_hex": public_key.hex(),
         "secret_key_hex": secret_key.hex(),
     }
-
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     fd = None
     try:
@@ -199,12 +270,12 @@ def _load_or_create_handshake_signer():
             handle.flush()
             os.fsync(handle.fileno())
     except FileExistsError:
-        # Another process created the key file first; use that canonical key.
         return _load_key_file()
     finally:
         if fd is not None:
             os.close(fd)
-
+    if os.name != "nt":
+        os.chmod(key_file, 0o600)
     return signer, public_key
 
 
@@ -329,6 +400,42 @@ OIDC_CLIENTS = {
     },
 }
 
+
+_AUTH_CODE_TTL_SECONDS = 300
+
+
+def _consume_validated_authorization_code(code, token_request):
+    """Validate client, redirect URI, expiry and PKCE before consuming a code.
+
+    The lock keeps validation and single-use removal atomic. A mismatched
+    client/redirect/verifier does not consume the legitimate client's code.
+    """
+    if not isinstance(code, str) or not code or len(code) > 256:
+        return None, "Invalid or expired authorization code"
+    if not isinstance(token_request, dict):
+        return None, "Invalid token request"
+
+    with _state_lock:
+        entry = oidc_auth_codes.get(code)
+        if not isinstance(entry, dict):
+            return None, "Invalid or expired authorization code"
+        error = validate_code_redemption(
+            entry,
+            token_request,
+            now=time.time(),
+            lifetime_seconds=_AUTH_CODE_TTL_SECONDS,
+        )
+        if error:
+            # Remove codes which are definitively expired, but do not let a
+            # wrong client or wrong verifier consume another client's code.
+            created_at = entry.get("created_at")
+            if isinstance(created_at, (int, float)) and not isinstance(created_at, bool):
+                age = time.time() - float(created_at)
+                if age < 0 or age > _AUTH_CODE_TTL_SECONDS:
+                    oidc_auth_codes.pop(code, None)
+            return None, error
+        return oidc_auth_codes.pop(code), None
+
 # Store WebSocket clients
 websocket_clients = []
 
@@ -356,8 +463,8 @@ def initialize_test_cases():
         {
             'id': 'test-1',
             'type': 'protocol',
-            'name': 'Basic KEMTLS Handshake',
-            'description': 'Tests the complete KEMTLS handshake flow with ML-KEM-768 and ML-DSA-65',
+            'name': 'Basic ML-KEM Component Demonstration',
+            'description': 'Runs local ML-KEM encapsulation/decapsulation and checks shared-secret equality; not a peer-to-peer protocol test.',
             'status': 'pending',
             'config': {
                 'kemAlgorithm': 'ML-KEM-768',
@@ -369,8 +476,8 @@ def initialize_test_cases():
         {
             'id': 'test-2',
             'type': 'security',
-            'name': 'Signature Verification',
-            'description': 'Validates ML-DSA-65 signature verification in the handshake',
+            'name': 'Local ML-DSA Signature Primitive',
+            'description': 'Tests local ML-DSA-65 signing and verification; it does not authenticate a remote server identity.',
             'status': 'pending',
             'config': {
                 'kemAlgorithm': 'ML-KEM-768',
@@ -381,8 +488,8 @@ def initialize_test_cases():
         {
             'id': 'test-3',
             'type': 'performance',
-            'name': 'Handshake Performance',
-            'description': 'Measures time taken for each phase of the handshake',
+            'name': 'Primitive Operation Performance',
+            'description': 'Measures local cryptographic primitive and component-operation timings, not a complete protocol handshake.',
             'status': 'pending',
             'config': {
                 'kemAlgorithm': 'ML-KEM-768',
@@ -418,8 +525,8 @@ def initialize_test_cases():
         {
             'id': 'test-6',
             'type': 'protocol',
-            'name': 'OIDC over KEMTLS',
-            'description': 'Tests OpenID Connect authentication flow over KEMTLS channel',
+            'name': 'OIDC over Experimental Encrypted Transport',
+            'description': 'Tests the experimental encrypted OIDC transport flow; not a standards-compliant KEMTLS/TLS certification test.',
             'status': 'pending',
             'config': {
                 'kemAlgorithm': 'ML-KEM-768',
@@ -430,8 +537,8 @@ def initialize_test_cases():
         {
             'id': 'test-7',
             'type': 'protocol',
-            'name': 'Mutual KEMTLS Auth (KEMTLS-PDK)',
-            'description': 'Tests bidirectional KEM authentication — both server and client authenticate via ML-KEM-768 (KEMTLS-PDK extension)',
+            'name': 'Local Two-KEM Component Demonstration',
+            'description': 'Runs a local two-KEM demonstration; does not establish remote client identity.',
             'status': 'pending',
             'config': {
                 'kemAlgorithm': 'ML-KEM-768',
@@ -1062,8 +1169,11 @@ def _require_kemtls_channel():
     marker = request.headers.get("X-KEMTLS-Session", "")
     supplied_token = request.headers.get("X-KEMTLS-Proxy-Token", "")
 
-    if marker != "true" or not supplied_token or not hmac.compare_digest(
-        supplied_token, _INTERNAL_PROXY_TOKEN
+    if (
+        request.remote_addr not in {"127.0.0.1", "::1"}
+        or marker != "true"
+        or not supplied_token
+        or not hmac.compare_digest(supplied_token, _INTERNAL_PROXY_TOKEN)
     ):
         return jsonify({
             "error": "invalid_request",
@@ -1074,7 +1184,7 @@ def _require_kemtls_channel():
 
 @app.route("/.well-known/openid-configuration", methods=["GET"])
 def oidc_discovery():
-    """OIDC Discovery endpoint — plain JSON per OpenID Connect Discovery 1.0.
+    """OIDC-style discovery document for this experimental prototype.
 
     Returns the discovery document as plain JSON with Content-Type:
     application/json, as required by OIDC Discovery 1.0. The ML-DSA-65
@@ -1093,10 +1203,10 @@ def oidc_discovery():
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": [SIG_ALG],
         "scopes_supported": ["openid", "profile", "email"],
-        "token_endpoint_auth_methods_supported": ["client_secret_post"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "grant_types_supported": ["authorization_code"],
         "code_challenge_methods_supported": ["S256"],
-        "transport_security": "KEMTLS",
+        "transport_security": "Experimental encrypted channel; standard HTTPS/TLS remains required",
         "kem_algorithms_supported": [KEM_ALG],
         "signature_algorithms_supported": [SIG_ALG],
         "nist_security_level": 3,
@@ -1142,7 +1252,9 @@ def oidc_authorize():
         return guard
 
     flow_start = time.time()
-    data = request.json or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "invalid_request", "error_description": "A JSON object is required"}), 400
     username = data.get("username", "")
     password = data.get("password", "")
 
@@ -1159,57 +1271,40 @@ def oidc_authorize():
         return jsonify({"error": "unsupported_response_type",
                         "message": "Only response_type=code is supported"}), 400
 
-    # — Client registration validation (OIDC Core 1.0 §3.1.2.1) ————————
-    if client_id not in OIDC_CLIENTS:
-        return jsonify({"error": "unauthorized_client",
-                        "message": f"client_id '{client_id}' is not registered"}), 400
-
-    # — Nonce replay protection ——————————————————————————————————————————
-    # Reject nonces already consumed within their TTL window.
-    with _state_lock:
-        now = time.time()
-        if nonce in _used_nonces and now < _used_nonces[nonce]:
-            return jsonify({"error": "invalid_request",
-                            "message": "nonce has already been used"}), 400
-
-    # — Step 1: Experimental cryptographic handshake demonstration ————————
-    # Never convert an exception into success. A failed or malformed result
-    # must stop the authorization flow before credentials or authorization
-    # codes are processed.
-    try:
-        kemtls_result = kemtls_engine.perform_handshake()
-        if not isinstance(kemtls_result, dict) or kemtls_result.get("success") is not True:
-            raise RuntimeError("Cryptographic handshake returned an unsuccessful result")
-
-        # Sanitize bytes values so jsonify can serialize the result.
-        kemtls_result = {
-            key: (value.hex() if isinstance(value, (bytes, bytearray)) else value)
-            for key, value in kemtls_result.items()
-        }
-    except Exception:
-        _tb.print_exc()
-        log_event("Transport", "Cryptographic handshake failed; authorization aborted", "FAIL", "CRITICAL")
+    # Bind the authorization request to a registered public client, its exact
+    # redirect URI, and mandatory PKCE S256. All registered clients are public.
+    validation_error = validate_authorization_request(
+        OIDC_CLIENTS, client_id, redirect_uri,
+        code_challenge, code_challenge_method,
+    )
+    if validation_error:
         return jsonify({
-            "success": False,
-            "error": "kemtls_handshake_failed",
-            "message": "The cryptographic handshake failed. Authorization was not performed.",
-        }), 500
+            "error": "invalid_request",
+            "error_description": validation_error,
+        }), 400
+    if not isinstance(nonce, str) or len(nonce) < 16 or len(nonce) > 256:
+        return jsonify({"error": "invalid_request", "error_description": "A nonce of 16-256 characters is required"}), 400
+    if not isinstance(state, str) or len(state) > 256:
+        return jsonify({"error": "invalid_request", "error_description": "state must be a string of at most 256 characters"}), 400
 
+    # The route is reachable only through the authenticated local TCP proxy.
+    # The proxy completes its pinned-key handshake before forwarding this request.
+    # Do not run RealKEMTLS.perform_handshake() here: it is a single-process
+    # component demonstration, not a transport authentication check.
     log_event(
         "Transport",
-        "Experimental cryptographic handshake operation completed; this is not a Finished-MAC proof",
+        "Request received through authenticated internal TCP proxy",
         "PASS",
         "INFO",
     )
 
-    # — Step 2: Authenticate user (hashed password, constant-time compare) ——
+    # Authenticate user (salted PBKDF2-HMAC-SHA256, constant-time comparison).
     user = OIDC_USERS.get(username)
     if not user or not _verify_password(password, user["password_hash"]):
         log_event("Authentication", f"Login failed for user '{username}'", "FAIL", "HIGH")
         return jsonify({
             "success": False,
             "message": "Invalid username or password",
-            "kemtls": kemtls_result,
         }), 401
 
     log_event("Authentication", f"User '{username}' authenticated", "PASS", "INFO")
@@ -1218,6 +1313,10 @@ def oidc_authorize():
     auth_code = os.urandom(32).hex()
     auth_time = time.time()
     with _state_lock:
+        if not reserve_nonce_once(
+            _used_nonces, nonce, now=auth_time, lifetime_seconds=_NONCE_TTL
+        ):
+            return jsonify({"error": "invalid_request", "error_description": "nonce has already been used"}), 400
         oidc_auth_codes[auth_code] = {
             "subject": username,
             "nonce": nonce,
@@ -1229,16 +1328,13 @@ def oidc_authorize():
             "code_challenge": code_challenge,
             "code_challenge_method": code_challenge_method,
         }
-        # Mark nonce as consumed to prevent replay within TTL window.
-        _used_nonces[nonce] = auth_time + _NONCE_TTL
 
     auth_duration = (time.time() - flow_start) * 1000
     log_event("Authorization", f"Authorization code issued for '{username}'", "PASS", "INFO")
 
     response_data = {
         "success": True,
-        "message": "Authorization successful",
-        "kemtls": kemtls_result,
+        "message": "Authorization successful over the authenticated experimental TCP proxy",
         "authorization": {
             "code": auth_code,
             "duration_ms": round(auth_duration, 2),
@@ -1265,63 +1361,18 @@ def oidc_token():
 
     flow_start = time.time()   # track real total round-trip from token request start
     token_start = flow_start
-    data = request.json or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "invalid_request", "error_description": "A JSON object is required"}), 400
     code = data.get("code", "")
     grant_type = data.get("grant_type", "")
-
-    if grant_type == "refresh_token":
-        refresh_token_value = data.get("refresh_token", "")
-        if not refresh_token_value:
-            return jsonify({"error": "invalid_request", "error_description": "refresh_token required"}), 400
-        try:
-            from pq_crypto.pq_jwt import verify_token_dilithium, refresh_access_token
-            # Verify the refresh token is valid and not expired
-            rt_payload = verify_token_dilithium(refresh_token_value)
-            if not rt_payload or not rt_payload.get("valid"):
-                return jsonify({"error": "invalid_grant", "error_description": "refresh token invalid or expired"}), 400
-            subject = rt_payload.get("sub", "")
-            new_access = token_service.create_access_token(subject)
-            return jsonify({
-                "access_token": new_access["token"],
-                "token_type": "Bearer",
-                "expires_in": 3600,
-                "scope": "openid profile email",
-            })
-        except Exception as rt_exc:
-            return jsonify({"error": "server_error", "error_description": str(rt_exc)}), 500
 
     if grant_type != "authorization_code":
         return jsonify({"error": "unsupported_grant_type"}), 400
 
-    # Thread-safe atomic pop of auth code
-    with _state_lock:
-        auth_entry = oidc_auth_codes.pop(code, None)
-    if not auth_entry:
-        return jsonify({"error": "invalid_grant", "message": "Invalid or expired authorization code"}), 400
-
-    # Check code expiry (5 minutes)
-    if time.time() - auth_entry["created_at"] > 300:
-        return jsonify({"error": "invalid_grant", "message": "Authorization code expired"}), 400
-
-    # Validate redirect_uri matches (OIDC Core 1.0 §3.1.3.2)
-    if auth_entry.get("redirect_uri") and data.get("redirect_uri"):
-        if auth_entry["redirect_uri"] != data["redirect_uri"]:
-            return jsonify({"error": "invalid_grant",
-                            "message": "redirect_uri mismatch"}), 400
-
-    # PKCE verification (RFC 7636) — if code_challenge was stored, verifier is required
-    stored_challenge = auth_entry.get("code_challenge", "")
-    if stored_challenge:
-        verifier = data.get("code_verifier", "")
-        if not verifier:
-            return jsonify({"error": "invalid_grant",
-                            "message": "code_verifier required (PKCE)"}), 400
-        # S256: BASE64URL(SHA256(ASCII(code_verifier)))
-        digest = hashlib.sha256(verifier.encode("ascii")).digest()
-        computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
-        if not hmac.compare_digest(computed, stored_challenge):
-            return jsonify({"error": "invalid_grant",
-                            "message": "PKCE code_verifier mismatch"}), 400
+    auth_entry, redemption_error = _consume_validated_authorization_code(code, data)
+    if redemption_error:
+        return jsonify({"error": "invalid_grant", "error_description": redemption_error}), 400
 
     subject = auth_entry["subject"]
     nonce = auth_entry.get("nonce", "")
@@ -1345,7 +1396,7 @@ def oidc_token():
     # Issue ID Token (ML-DSA-65 signed JWT) with at_hash
     id_token_data = token_service.create_id_token(
         subject=subject,
-        audience=data.get("client_id", auth_entry.get("client_id", "quantumshield-dashboard")),
+        audience=auth_entry["client_id"],
         nonce=nonce,
         at_hash=at_hash,
         session_hash=session_hash,
@@ -1398,7 +1449,7 @@ def oidc_token():
 
 @app.route("/oidc/userinfo", methods=["GET"])
 def oidc_userinfo():
-    """Protected UserInfo endpoint — requires valid access token."""
+    """Prototype UserInfo endpoint; requires a server-issued valid access token."""
     # Enforce KEMTLS-only access
     guard = _require_kemtls_channel()
     if guard:
@@ -1409,19 +1460,15 @@ def oidc_userinfo():
         return jsonify({"error": "invalid_token"}), 401
 
     token = auth_header[7:]
-    try:
-        token_service.verify_token(token)
-    except Exception as e:
-        return jsonify({"error": "invalid_token", "error_description": str(e)}), 401
-    
-    token_entry = oidc_tokens.get(token)
-    if not token_entry:
+    verified_claims = token_service.verify_access_token(token)
+    if not isinstance(verified_claims, dict) or verified_claims.get("valid") is not True:
         return jsonify({"error": "invalid_token"}), 401
 
-    if time.time() > token_entry["exp"]:
-        return jsonify({"error": "token_expired"}), 401
-
-    username = token_entry["subject"]
+    # The ML-DSA signature and exp/iss/sub/scope/jti claims are authoritative.
+    # Do not require an in-memory token registry: a valid token should remain
+    # verifiable across an application restart when the persistent signing key
+    # is unchanged.
+    username = verified_claims["sub"]
     user = OIDC_USERS.get(username, {})
 
     return jsonify({
@@ -1609,9 +1656,17 @@ def kemtls_send():
     This replaces TLS record-layer encryption: ALL OIDC payloads
     travel encrypted with the KEMTLS-derived key.
     """
-    data = request.json or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "invalid_request", "message": "A JSON object is required"}), 400
     session_id = data.get("session_id", "")
     encrypted_hex = data.get("encrypted_data", "")
+    if (
+        not isinstance(session_id, str) or not session_id or len(session_id) > 128
+        or not isinstance(encrypted_hex, str) or not encrypted_hex
+        or len(encrypted_hex) > 2 * 131072
+    ):
+        return jsonify({"error": "invalid_request", "message": "Invalid or oversized encrypted channel request"}), 400
 
     # Thread-safe session validation and expiry check under lock.
     with _state_lock:
@@ -1655,76 +1710,15 @@ def kemtls_send():
 
 @app.route("/kemtls/browser-encap", methods=["POST"])
 def kemtls_browser_encap():
-    """
-    Round-2 of the real 2-party KEMTLS browser handshake.
-
-    This endpoint completes a genuine ML-KEM-768 key exchange:
-      Round 1: Client calls /kemtls/browser-handshake → receives server_kem_pk
-               (server stores the private key under pk_nonce)
-      Round 2: Client encapsulates against server_kem_pk using liboqs-wasm or
-               a server-side proxy, then POSTs {pk_nonce, kem_ciphertext} here.
-               Server decapsulates → both sides hold the same shared secret.
-               Server derives session key via HKDF and returns session_id.
-
-    For browsers without liboqs-wasm, /kemtls/browser-handshake performs the
-    full exchange server-side using real ML-KEM-768 ops (encap + decap).
-    This endpoint is the reference 2-party path for liboqs-capable clients.
-    """
-    import oqs as _oqs
-    data = request.get_json(silent=True) or {}
-    pk_nonce = data.get("pk_nonce", "")
-    kem_ciphertext_hex = data.get("kem_ciphertext", "")
-
-    if not pk_nonce or not kem_ciphertext_hex:
-        return jsonify({"success": False, "error": "pk_nonce and kem_ciphertext required"}), 400
-
-    # Retrieve stored server KEM private key
-    store_key = f"__kem_pk_{pk_nonce}"
-    with _state_lock:
-        kem_store = kemtls_sessions.pop(store_key, None)
-    if not kem_store:
-        return jsonify({"success": False, "error": "pk_nonce expired or invalid"}), 400
-    if time.time() - kem_store["created_at"] > 60:
-        return jsonify({"success": False, "error": "pk_nonce expired (>60s)"}), 400
-
-    try:
-        ephemeral_kem = kem_store["kem"]
-        server_kem_pk = kem_store["pk"]
-        kem_ciphertext = bytes.fromhex(kem_ciphertext_hex)
-
-        # Real 2-party KEM: server decapsulates client's ciphertext
-        pq_shared_secret = ephemeral_kem.decap_secret(kem_ciphertext)
-
-        # Derive PQ session key
-        pq_session_key = _hkdf_derive_key(
-            pq_shared_secret,
-            salt=server_kem_pk[:32],
-            info=b"kemtls v1 browser channel key",
-        )
-
-        # Create encrypted session
-        session_id = os.urandom(16).hex()
-        channel = SecureOIDCChannel.__new__(SecureOIDCChannel)
-        channel.key = pq_session_key
-        channel.aes = AESGCM(pq_session_key)
-        with _state_lock:
-            kemtls_sessions[session_id] = {
-                "channel": channel,
-                "created_at": time.time(),
-                "channel_verified": False,
-            }
-
-        log_event("Transport", "KEMTLS browser-encap — real 2-party ML-KEM-768 exchange complete", "PASS", "INFO")
-
-        return jsonify({
-            "success": True,
-            "session_id": session_id,
-            "note": "Real 2-party ML-KEM-768 key exchange — server decapsulated client ciphertext",
-        })
-
-    except Exception as exc:
-        log_event("Transport", f"browser-encap failed: {exc}", "FAIL", "HIGH")
-        return jsonify({"success": False, "error": str(exc)}), 500
+    """Retired endpoint: the current browser client does not perform ML-KEM encapsulation."""
+    return jsonify({
+        "success": False,
+        "error": "browser_kem_encapsulation_not_supported",
+        "message": (
+            "The current browser client uses a P-256-wrapped demonstration key. "
+            "This endpoint is disabled until a real browser-side ML-KEM client is available."
+        ),
+    }), 410
 
 
 @app.route("/kemtls/browser-handshake", methods=["POST"])
@@ -1732,85 +1726,94 @@ def kemtls_browser_handshake():
     """
     Hybrid KEMTLS browser handshake (Round 1 + Proxy Key Delivery).
     
-    [SECURITY NOTICE] This route uses a Hybrid P-256 + ML-KEM-768 
-    approach strictly for browser-compatibility in the web demo.
-    The native TCP KEMTLS bridge (Port 9999) remains 100% PQ-Secure.
-    
-    This provides Post-Quantum protection for browser clients:
-    1. Server generates a REAL ML-KEM-768 session key.
-    2. Server wraps that key using the Browser's ephemeral P-256 public key.
-    3. Browser decrypts the session key and uses it for subsequent OIDC traffic.
+    Experimental browser key-delivery demonstration.
+
+    The server generates an ML-KEM-derived demonstration key and wraps it to
+    the browser using classical P-256 ECDH. This browser path is therefore not
+    post-quantum end-to-end and is not a standards-compliant KEMTLS handshake.
+    Keep HTTPS enabled. The native TCP prototype is a separate pinned-key
+    experiment and is not independently reviewed or a TLS replacement.
     """
     import oqs as _oqs
-    
-    data = request.json or {}
-    client_p256_pk_hex = data.get("client_p256_pk") # Browser's ephemeral ECDH PK
-    
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": "invalid_request"}), 400
+    client_p256_pk_hex = data.get("client_p256_pk")
+    if not isinstance(client_p256_pk_hex, str) or len(client_p256_pk_hex) != 130:
+        return jsonify({"success": False, "error": "invalid_p256_public_key"}), 400
+
     try:
-        # 1. Generate real ML-KEM-768 session secret
-        kem = _oqs.KeyEncapsulation(KEM_ALG)
-        server_kem_pk = kem.generate_keypair()
-        # Server performs both sides for the browser-leg to establish the PQ secret,
-        # then delivers it securely via the Browser's P-256 key.
-        kem_ciphertext, pq_shared_secret = kem.encap_secret(server_kem_pk)
-        
-        # 2. Derive the PQ session key (matches kemtls_server_tcp logic)
-        pq_session_key = _hkdf_derive_key(
-            pq_shared_secret,
-            salt=server_kem_pk[:32],
-            info=b"kemtls v1 browser channel key"
+        client_p256_pk_bytes = bytes.fromhex(client_p256_pk_hex)
+        if len(client_p256_pk_bytes) != 65 or client_p256_pk_bytes[0] != 0x04:
+            raise ValueError("Expected a 65-byte uncompressed P-256 public key")
+        client_p256_pk_obj = ec.EllipticCurvePublicKey.from_encoded_point(
+            ec.SECP256R1(), client_p256_pk_bytes
         )
-        
-        # 3. Securely deliver the PQ key to the browser via P-256 (ECDH)
+
+        # This is a server-generated demonstration secret using an ML-KEM
+        # primitive. It is NOT a browser-side ML-KEM exchange: the server
+        # generates the secret and wraps it to the browser with P-256 ECDH.
+        kem = _oqs.KeyEncapsulation(KEM_ALG)
+        try:
+            server_kem_pk = kem.generate_keypair()
+            kem_ciphertext, demo_shared_secret = kem.encap_secret(server_kem_pk)
+        finally:
+            kem.free()
+
+        demo_session_key = _hkdf_derive_key(
+            demo_shared_secret,
+            salt=kem_ciphertext[:32],
+            info=b"quantumshield browser key-delivery demo v1",
+        )
+
+        # P-256 ECDH wraps the server-generated demonstration key. External
+        # access MUST remain behind HTTPS; this is not post-quantum browser TLS.
         server_p256_sk = ec.generate_private_key(ec.SECP256R1())
         server_p256_pk = server_p256_sk.public_key()
-        
-        wrapped_key_payload = {"success": True}
-        
-        if client_p256_pk_hex:
-            client_p256_pk_obj = ec.EllipticCurvePublicKey.from_encoded_point(
-                ec.SECP256R1(), bytes.fromhex(client_p256_pk_hex))
-            
-            # Perform ECDH
-            ecdh_secret = server_p256_sk.exchange(ec.ECDH(), client_p256_pk_obj)
-            
-            # Derive wrapping key
-            wrapping_key = HKDF(
-                algorithm=_SHA256Cls(), length=32, salt=None,
-                info=b"p256-kemtls-wrap", backend=default_backend()
-            ).derive(ecdh_secret)
-            
-            # Encrypt the PQ session key
-            wrap_aes = _AESGCM_IMPORT(wrapping_key)
-            nonce = os.urandom(12)
-            wrapped_pq_key = nonce + wrap_aes.encrypt(nonce, pq_session_key, None)
-            
-            wrapped_key_payload.update({
-                "server_p256_pk": server_p256_pk.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint).hex(),
-                "wrapped_pq_key": wrapped_pq_key.hex(),
-                "kem_ciphertext": kem_ciphertext.hex(), # For visualization (Image 3)
-                "pk_nonce": os.urandom(16).hex()
-            })
+        ecdh_secret = server_p256_sk.exchange(ec.ECDH(), client_p256_pk_obj)
+        wrapping_key = HKDF(
+            algorithm=_SHA256Cls(), length=32, salt=None,
+            info=b"quantumshield browser p256 key wrapper v1",
+            backend=default_backend(),
+        ).derive(ecdh_secret)
+        wrap_aes = _AESGCM_IMPORT(wrapping_key)
+        nonce = os.urandom(12)
+        wrapped_demo_key = nonce + wrap_aes.encrypt(nonce, demo_session_key, None)
 
-        # 4. Store the session
         session_id = os.urandom(16).hex()
         channel = SecureOIDCChannel.__new__(SecureOIDCChannel)
-        channel.key = pq_session_key
-        channel.aes = _AESGCM_IMPORT(pq_session_key)
-        
+        channel.key = demo_session_key
+        channel.aes = _AESGCM_IMPORT(demo_session_key)
         with _state_lock:
             kemtls_sessions[session_id] = {
                 "channel": channel,
-                "created_at": time.time()
+                "created_at": time.time(),
             }
 
-        wrapped_key_payload["session_id"] = session_id
-        log_event("Transport", "Hybrid KEMTLS browser handshake complete — PQ key delivered via P-256", "PASS", "INFO")
-        return jsonify(wrapped_key_payload)
+        log_event(
+            "Transport",
+            "Experimental browser key-delivery demo: P-256 ECDH wrapper; not post-quantum browser handshake",
+            "INFO",
+            "INFO",
+        )
+        return jsonify({
+            "success": True,
+            "session_id": session_id,
+            "server_p256_pk": server_p256_pk.public_bytes(
+                Encoding.X962, PublicFormat.UncompressedPoint
+            ).hex(),
+            "wrapped_pq_key": wrapped_demo_key.hex(),
+            "browser_transport": "P-256 ECDH key delivery; HTTPS required; not a post-quantum browser handshake",
+        })
 
-    except Exception as e:
-        log_event("Transport", f"Browser handshake failed: {e}", "FAIL", "HIGH")
-        return jsonify({"success": False, "error": str(e)}), 500
+    except (ValueError, TypeError) as exc:
+        log_event("Transport", "Browser key-delivery request rejected", "FAIL", "HIGH")
+        return jsonify({"success": False, "error": "invalid_p256_public_key"}), 400
+    except Exception:
+        app.logger.exception("Browser key-delivery demonstration failed")
+        log_event("Transport", "Browser key-delivery demonstration failed", "FAIL", "HIGH")
+        return jsonify({"success": False, "error": "browser_key_delivery_failed"}), 500
 
 
 
@@ -1824,269 +1827,141 @@ def kemtls_browser_encap_proxy():
     and decap), no real key agreement occurs — the 'shared secret' was never
     secret from the encapsulating party.
 
-    Correct browser path:
-      Round 1: POST /kemtls/browser-handshake  → receive server_kem_pk + pk_nonce
-      Round 2: Browser encapsulates using liboqs-wasm → POST {pk_nonce, kem_ciphertext}
-               to /kemtls/browser-encap → server decapsulates → session established.
-
-    This endpoint is intentionally disabled to preserve protocol correctness.
+    Browser-side ML-KEM is not implemented in this repository. The supported
+    browser demonstration uses a server-generated key wrapped by P-256 ECDH.
+    This endpoint remains disabled until a genuine browser-side ML-KEM client
+    and a reviewed message flow are implemented.
     """
     return jsonify({
         "error": "disabled",
         "reason": (
-            "Server-proxy encapsulation violates KEMTLS forward secrecy. "
-            "Use /kemtls/browser-handshake + /kemtls/browser-encap with "
-            "client-side liboqs-wasm encapsulation."
+            "Browser-side ML-KEM encapsulation is not implemented. The current "
+            "browser flow is a P-256 ECDH key-delivery demonstration and must "
+            "not be described as a post-quantum browser handshake."
         ),
-    }), 405
+    }), 410
 
 
 @app.route("/kemtls/redeem-tcp-token", methods=["POST"])
 def kemtls_redeem_tcp_token():
-    """
-    TCP-to-Dashboard Bridge — Real KEMTLS -> Web Session.
-
-    Accepts the ML-DSA-65 signed ID Token issued by the standalone
-    kemtls_server_tcp.py after a genuine two-party ML-KEM-768 handshake.
-
-    Flow:
-      1. kemtls_server_tcp.py performs real KEMTLS with kemtls_client_tcp.py
-      2. Server issues an ML-DSA-65 JWT (id_token) and returns sig_pk_hex
-      3. Client POSTs {id_token, sig_pk_hex, username} here
-      4. We verify the ML-DSA-65 signature with oqs
-      5. We verify the JWT expiry and issuer
-      6. We create a Flask session (authenticated=True) and return dashboard URL
-
-    This is the ONLY path that achieves genuine KEMTLS + dashboard access.
-    The browser-encap-proxy remains disabled — this does NOT re-enable it.
-    """
-    import oqs as _oqs
-
-    data = request.json or {}
-    id_token   = data.get("id_token", "")
-    sig_pk_hex = data.get("sig_pk_hex", "")
-    username   = data.get("username", "")
-
-    if not id_token or not username:
-        return jsonify({
-            "success": False,
-            "error": "missing_fields",
-            "message": "id_token and username are required",
-        }), 400
-
-    # ── Step 1: Decode token parts ────────────────────────────────────
-    parts = id_token.split(".")
-    if len(parts) != 3:
-        return jsonify({"success": False, "error": "malformed_token",
-                        "message": "Expected 3-part JWT"}), 400
-
-    try:
-        import base64 as _b64
-
-        def _b64url_decode(s):
-            pad = 4 - len(s) % 4
-            return _b64.urlsafe_b64decode(s + "=" * pad)
-
-        signing_input   = f"{parts[0]}.{parts[1]}"
-        signature_bytes = _b64url_decode(parts[2])
-        payload         = json.loads(_b64url_decode(parts[1]))
-    except Exception as e:
-        return jsonify({"success": False, "error": "decode_error",
-                        "message": str(e)}), 400
-
-    # ── Step 2: Verify ML-DSA-65 signature ───────────────────────────
-    # sig_pk_hex is optional: if not provided, use the server's own signing key
-    if not sig_pk_hex:
-        try:
-            sig_pk_hex = token_service.sig_pk.hex()
-        except Exception:
-            sig_pk_hex = ""
-
-    try:
-        sig_pk      = bytes.fromhex(sig_pk_hex)
-        verifier    = _oqs.Signature(SIG_ALG)
-        sig_valid   = verifier.verify(signing_input.encode(), signature_bytes, sig_pk)
-    except Exception as e:
-        return jsonify({"success": False, "error": "sig_verify_error",
-                        "message": f"Signature verification failed: {e}"}), 400
-
-    if not sig_valid:
-        log_event("TCP-Redeem", f"Invalid ML-DSA-65 signature for '{username}'",
-                  "FAIL", "HIGH")
-        return jsonify({"success": False, "error": "invalid_signature",
-                        "message": "ML-DSA-65 signature verification failed"}), 401
-
-    # ── Step 3: Validate JWT claims ───────────────────────────────────
-    if payload.get("exp", 0) < time.time():
-        return jsonify({"success": False, "error": "token_expired",
-                        "message": "Token has expired"}), 401
-    if payload.get("sub", "").lower() != username.lower():
-        return jsonify({"success": False, "error": "subject_mismatch",
-                        "message": "Token subject does not match username"}), 401
-
-    # ── Step 4: Verify username exists in our user store ─────────────
-    if username not in OIDC_USERS:
-        return jsonify({"success": False, "error": "unknown_user",
-                        "message": f"User '{username}' not found"}), 401
-
-    # ── Step 5: Create authenticated Flask session ────────────────────
-    flask_session.clear()
-    flask_session.update({
-        "user":          username,
-        "username":      username,
-        "authenticated": True,
-        "login_time":    time.time(),
-        "last_activity": time.time(),
-        "login_method":  "kemtls_tcp",  # mark as real KEMTLS
-    })
-    flask_session.permanent = True
-    flask_session.modified  = True
-
-    log_event("TCP-Redeem",
-              f"Real KEMTLS TCP login — '{username}' authenticated via ML-DSA-65 JWT",
-              "PASS", "INFO")
-
-    dashboard_url = f"{request.url_root.rstrip('/')}/dashboard"
+    """Retired legacy path: caller-supplied JWT public keys are not trusted."""
     return jsonify({
-        "success":       True,
-        "message":       "Token verified — Flask session created",
-        "username":      username,
-        "dashboard_url": dashboard_url,
-        "login_method":  "kemtls_tcp",
-        "sig_algorithm": SIG_ALG,
-        "sig_verified":  True,
-    })
+        "success": False,
+        "error": "legacy_token_redemption_disabled",
+        "message": "Use the supported one-time encrypted browser login flow.",
+    }), 410
+
 
 @app.route("/kemtls/handshake-mutual", methods=["POST"])
 def kemtls_handshake_mutual():
-    """
-    KEMTLS Mutual Authentication Handshake (KEMTLS-PDK extension).
-
-    Extends the standard 5-step server-auth handshake with 3 additional steps
-    that authenticate the *client* via a second KEM round:
-      6. Client generates ephemeral KEM keypair → sends to server.
-      7. Server encapsulates → sends client_ciphertext.
-      8. Client decapsulates → both derive blended session key:
-         final_key = SHA3-256(server_shared_secret || client_shared_secret)
-
-    This follows the KEMTLS-PDK concept (Wiggers & Bhargavan, IACR 2021/779).
-    """
-    mutual_result = kemtls_engine.perform_handshake_with_client_auth()
-
-    if not mutual_result["success"]:
-        log_event("Transport", "KEMTLS mutual auth handshake failed", "FAIL", "CRITICAL")
-        return jsonify({"success": False, "message": "KEMTLS mutual auth handshake failed"}), 500
-
-    # Derive channel key from _shared_secret (blended key from dual KEM)
-    shared_secret = mutual_result["_shared_secret"]  # bytes
-    session_id = os.urandom(16).hex()
-
-    log_event("Transport", "KEMTLS mutual auth completed — bidirectional KEM auth established", "PASS", "INFO")
-
-    # Derive channel key via HKDF-SHA256 (RFC 5869) from the blended mutual secret.
-    channel_key = _hkdf_derive_key(
-        shared_secret,
-        salt=None,
-        info=b"kemtls-pdk v1 mutual channel key",
-    )
-    channel = SecureOIDCChannel.__new__(SecureOIDCChannel)
-    channel.key = channel_key
-    channel.aes = AESGCM(channel_key)
-
-    with _state_lock:
-        kemtls_sessions[session_id] = {
-            "channel": channel,  # required by /kemtls/send
-            "created_at": time.time(),
-        }
-
-    safe_result = {k: v for k, v in mutual_result.items() if k != "_shared_secret"}
+    """Retired local-only demo; it did not authenticate an independent peer."""
     return jsonify({
-        "success": True,
-        "session_id": session_id,
-        "kemtls": safe_result,
-    })
+        "success": False,
+        "error": "local_mutual_auth_demo_disabled",
+        "message": "This single-process demonstration is not a peer-authentication protocol.",
+    }), 410
 
 
 @app.route("/api/benchmark/pqtls-comparison", methods=["POST"])
 @login_required
 def api_benchmark_pqtls():
-    """
-    Run the live KEMTLS vs PQ-TLS emulation benchmark (50 iterations each).
-    Returns JSON with mean/median/stdev for both protocols and KEMTLS advantage.
-    This runs the REAL ML-KEM-768 + ML-DSA-65 crypto — expect ~20-30s to complete.
-
-    IMPORTANT: There is NO live PQ-TLS implementation. PQ-TLS figures are MODELLED
-    by adding the cost of one extra ML-DSA-65 Sign+Verify round (CertificateVerify)
-    on top of real KEMTLS measurements. This must be clearly stated to consumers of
-    this API. See methodology_disclaimer in the returned data for full details.
-    """
+    """Run a KEM-only vs KEM+signature component-operation model, not a protocol benchmark."""
     try:
-        import sys, os
-        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import sys
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if project_root not in sys.path:
+            sys.path.insert(0, project_root)
         from metrics.benchmark import benchmark_pqtls_emulation
-        log_event("Benchmark", "Starting live KEMTLS vs PQ-TLS comparison (50 iterations)…", "INFO", "INFO")
-        result = benchmark_pqtls_emulation(iterations=1000)
-        log_event("Benchmark", f"Comparison complete — KEMTLS advantage: {result['kemtls_advantage_ms']:.3f} ms", "PASS", "INFO")
+
+        request_data = request.get_json(silent=True) or {}
+        iterations = request_data.get("iterations", 500)
+        if isinstance(iterations, bool) or not isinstance(iterations, int):
+            return jsonify({"success": False, "error": "iterations must be an integer"}), 400
+        if not 10 <= iterations <= 5000:
+            return jsonify({"success": False, "error": "iterations must be between 10 and 5000"}), 400
+
+        result = benchmark_pqtls_emulation(iterations=iterations)
+        delta = result.get("modeled_component_delta_ms")
+        log_event("Benchmark", f"Component-operation model completed; added Sign+Verify mean={delta} ms", "PASS", "INFO")
         return jsonify({
             "success": True,
+            "measurement_type": "component-operation model only",
             "data": result,
-            "pqtls_disclaimer": (
-                "PQ-TLS figures are MODELLED, not measured. "
-                "No live PQ-TLS implementation exists in this project. "
-                "See data.methodology_disclaimer for full details."
+            "disclaimer": (
+                "These are not complete KEMTLS, TLS 1.3, or PQ-TLS protocol measurements. "
+                "Do not derive protocol latency or security claims from them."
             ),
         })
-    except Exception as e:
-        log_event("Benchmark", f"Benchmark failed: {e}", "FAIL", "ERROR")
-        return jsonify({"success": False, "error": str(e)}), 500
+    except Exception:
+        app.logger.exception("Component benchmark failed")
+        log_event("Benchmark", "Component benchmark failed", "FAIL", "ERROR")
+        return jsonify({"success": False, "error": "component_benchmark_failed"}), 500
 
 
 @app.route("/api/test/tcp-kemtls", methods=["POST"])
 @login_required
 def api_test_tcp_kemtls():
+    """Run opt-in local TCP identity/channel and OIDC integration checks.
+
+    This test uses only explicitly configured credentials and does not return
+    authorization codes or token material to the dashboard.
     """
-    Run the TCP KEMTLS end-to-end test (server + client in-process).
-    Demonstrates true transport-layer KEMTLS with OIDC over raw TCP.
-    """
+    test_username = os.environ.get("QUANTUMSHIELD_TEST_USERNAME", "admin").strip()
+    test_password = os.environ.get("QUANTUMSHIELD_TEST_PASSWORD", "")
+    if not test_password and test_username == "admin":
+        test_password = os.environ.get("QUANTUMSHIELD_ADMIN_PASSWORD", "")
+    if not test_username or not test_password or test_username not in OIDC_USERS:
+        return jsonify({
+            "success": False,
+            "error": "test_credentials_not_configured",
+            "message": "Configure QUANTUMSHIELD_TEST_USERNAME and QUANTUMSHIELD_TEST_PASSWORD for this optional test.",
+        }), 503
+
+    client = None
     try:
-        import sys, os
-        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import sys
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if project_root not in sys.path:
+            sys.path.insert(0, project_root)
         from kemtls_client_tcp import KEMTLSTCPClient
 
-        log_event("TCP-KEMTLS", "Starting TCP KEMTLS end-to-end OIDC test", "INFO", "INFO")
-
-        # Use singleton server — avoids OSError: Address already in use on repeated calls
-        _get_tcp_server()  # ensures server is running (no-op if already started)
-
-        # Run client OIDC flow
-        client = KEMTLSTCPClient(server_host='127.0.0.1', server_port=19999)
-
-        auth_response = client.authorize(username='alice', client_id='tcp_test_client', state='tcp_state_123')
-        auth_code = auth_response.get('auth_code', '')
-        token_response = client.get_token(auth_code=auth_code, client_id='tcp_test_client')
-        client.close()
-
-        success = (
-            auth_response.get('status') == 'success' and
-            token_response.get('status') == 'success' and
-            token_response.get('id_token') is not None
+        _get_tcp_server()
+        client = KEMTLSTCPClient(server_host="127.0.0.1", server_port=19999)
+        auth_response = client.authorize(
+            username=test_username,
+            password=test_password,
+            client_id="tcp_test_client",
+            state=os.urandom(16).hex(),
         )
+        if auth_response.get("status") != "success" or not auth_response.get("auth_code"):
+            return jsonify({"success": False, "error": "tcp_authorization_failed"}), 401
 
-        log_event("TCP-KEMTLS", f"TCP KEMTLS E2E test {'passed' if success else 'failed'}", "PASS" if success else "FAIL", "INFO")
-
+        token_response = client.get_token(
+            auth_code=auth_response["auth_code"],
+            client_id="tcp_test_client",
+        )
+        success = token_response.get("status") == "success" and bool(token_response.get("id_token"))
+        log_event(
+            "TCP-Prototype",
+            "TCP encrypted OIDC integration test " + ("passed" if success else "failed"),
+            "PASS" if success else "FAIL",
+            "INFO",
+        )
         return jsonify({
             "success": success,
-            "transport": "Raw TCP (NO TLS)",
-            "protocol": "KEMTLS",
-            "auth_code": auth_code,
-            "id_token_preview": (token_response.get('id_token', '')[:60] + '...')
-                                if token_response.get('id_token') else None,
-            "message": "End-to-end OIDC flow completed over TCP KEMTLS" if success else "TCP KEMTLS test failed",
-        })
-
-    except Exception as e:
-        log_event("TCP-KEMTLS", f"TCP KEMTLS test failed: {e}", "FAIL", "ERROR")
-        return jsonify({"success": False, "error": str(e)}), 500
+            "transport": "experimental pinned-key TCP channel",
+            "protocol_status": "prototype; not a standards-compliant TLS replacement",
+            "message": "OIDC-style authorization-code and token exchange completed" if success else "TCP integration test failed",
+        }), (200 if success else 502)
+    except Exception:
+        app.logger.exception("TCP prototype integration test failed")
+        return jsonify({"success": False, "error": "tcp_integration_test_failed"}), 500
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                app.logger.exception("Failed to close TCP test client")
 
 
 @app.route("/api/kemtls-tcp-login", methods=["POST"])
@@ -2235,6 +2110,8 @@ def api_kemtls_tcp_login():
 
 def _handle_kemtls_oidc(oidc_request, session_id):
     """Route decrypted OIDC requests to the appropriate handler."""
+    if not isinstance(oidc_request, dict):
+        return {"error": "invalid_request", "message": "A JSON object is required"}
     req_type = oidc_request.get("type", "")
 
     if req_type == "authorize":
@@ -2248,7 +2125,9 @@ def _handle_kemtls_oidc(oidc_request, session_id):
 
 
 def _kemtls_authorize(oidc_request, session_id):
-    """OIDC Authorization over KEMTLS encrypted channel."""
+    """OIDC-style authorization over the experimental encrypted channel."""
+    if not isinstance(oidc_request, dict):
+        return {"error": "invalid_request", "message": "A JSON object is required"}
     username = oidc_request.get("username", "")
     password = oidc_request.get("password", "")
 
@@ -2265,16 +2144,17 @@ def _kemtls_authorize(oidc_request, session_id):
         return {"error": "unsupported_response_type",
                 "message": "Only response_type=code is supported"}
 
-    # Client registration validation
-    if client_id not in OIDC_CLIENTS:
-        return {"error": "unauthorized_client",
-                "message": f"client_id '{client_id}' is not registered"}
-
-    # Nonce replay protection
-    with _state_lock:
-        now = time.time()
-        if nonce in _used_nonces and now < _used_nonces[nonce]:
-            return {"error": "invalid_request", "message": "nonce has already been used"}
+    # Exact redirect URI allowlist and mandatory PKCE S256 for every public client.
+    validation_error = validate_authorization_request(
+        OIDC_CLIENTS, client_id, redirect_uri,
+        code_challenge, code_challenge_method,
+    )
+    if validation_error:
+        return {"error": "invalid_request", "message": validation_error}
+    if not isinstance(nonce, str) or len(nonce) < 16 or len(nonce) > 256:
+        return {"error": "invalid_request", "message": "A nonce of 16-256 characters is required"}
+    if not isinstance(state, str) or len(state) > 256:
+        return {"error": "invalid_request", "message": "state must be a string of at most 256 characters"}
 
     # Authenticate user — constant-time hashed password comparison
     user = OIDC_USERS.get(username)
@@ -2287,6 +2167,10 @@ def _kemtls_authorize(oidc_request, session_id):
     auth_code = os.urandom(32).hex()
     auth_time = time.time()
     with _state_lock:
+        if not reserve_nonce_once(
+            _used_nonces, nonce, now=auth_time, lifetime_seconds=_NONCE_TTL
+        ):
+            return {"error": "invalid_request", "message": "nonce has already been used"}
         oidc_auth_codes[auth_code] = {
             "subject": username,
             "nonce": nonce,
@@ -2298,7 +2182,6 @@ def _kemtls_authorize(oidc_request, session_id):
             "code_challenge": code_challenge,
             "code_challenge_method": code_challenge_method,
         }
-        _used_nonces[nonce] = auth_time + _NONCE_TTL
 
     log_event("Authorization", f"Auth code issued for '{username}' (KEMTLS channel)", "PASS", "INFO")
 
@@ -2318,32 +2201,20 @@ def _kemtls_authorize(oidc_request, session_id):
 
 
 def _kemtls_token(oidc_request):
-    """OIDC Token Exchange over KEMTLS encrypted channel."""
+    """OIDC-style token exchange over the experimental encrypted channel."""
+    if not isinstance(oidc_request, dict):
+        return {"error": "invalid_request", "message": "A JSON object is required"}
     code = oidc_request.get("code", "")
     grant_type = oidc_request.get("grant_type", "")
 
     if grant_type != "authorization_code":
         return {"error": "unsupported_grant_type"}
 
-    # Thread-safe atomic pop under lock
-    with _state_lock:
-        auth_entry = oidc_auth_codes.pop(code, None)
-    if not auth_entry:
-        return {"error": "invalid_grant", "message": "Invalid or expired authorization code"}
-
-    if time.time() - auth_entry["created_at"] > 300:
-        return {"error": "invalid_grant", "message": "Authorization code expired"}
-
-    # PKCE verification (RFC 7636)
-    stored_challenge = auth_entry.get("code_challenge", "")
-    if stored_challenge:
-        verifier = oidc_request.get("code_verifier", "")
-        if not verifier:
-            return {"error": "invalid_grant", "message": "code_verifier required (PKCE)"}
-        digest = hashlib.sha256(verifier.encode("ascii")).digest()
-        computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
-        if not hmac.compare_digest(computed, stored_challenge):
-            return {"error": "invalid_grant", "message": "PKCE code_verifier mismatch"}
+    auth_entry, redemption_error = _consume_validated_authorization_code(
+        code, oidc_request
+    )
+    if redemption_error:
+        return {"error": "invalid_grant", "message": redemption_error}
 
     subject = auth_entry["subject"]
     nonce = auth_entry.get("nonce", "")
@@ -2366,7 +2237,7 @@ def _kemtls_token(oidc_request):
 
     id_token_data = token_service.create_id_token(
         subject=subject,
-        audience=oidc_request.get("client_id", "quantumshield-dashboard"),
+        audience=auth_entry["client_id"],
         nonce=nonce,
         at_hash=at_hash,
         session_hash=session_hash,
@@ -2412,24 +2283,26 @@ def _kemtls_token(oidc_request):
 
 
 def _kemtls_userinfo(oidc_request):
-    """OIDC UserInfo over KEMTLS encrypted channel."""
+    """Return user claims only for a valid, signed ML-DSA access token."""
     access_token = oidc_request.get("access_token", "")
-    token_entry = oidc_tokens.get(access_token)
-    if not token_entry:
+    if not isinstance(access_token, str) or not access_token:
         return {"error": "invalid_token"}
 
-    if time.time() > token_entry["exp"]:
-        return {"error": "token_expired"}
+    verified_claims = token_service.verify_access_token(access_token)
+    if not isinstance(verified_claims, dict) or verified_claims.get("valid") is not True:
+        return {"error": "invalid_token"}
 
-    username = token_entry["subject"]
+    # Cryptographic validation is authoritative and survives process restarts
+    # when the OIDC token-signing identity is persisted. This prototype does
+    # not provide immediate token revocation; short token lifetimes are used.
+    username = verified_claims["sub"]
     user = OIDC_USERS.get(username, {})
-
     return {
         "sub": username,
         "name": user.get("name", username),
         "email": user.get("email", ""),
         "email_verified": True,
-        "transport": "KEMTLS encrypted channel",
+        "transport": "experimental encrypted channel",
     }
 
 
@@ -2471,28 +2344,32 @@ _bridge_started = False
 _bridge_start_lock = threading.Lock()
 
 
+def _start_kemtls_tcp_bridge_once():
+    """Start the public TCP prototype listener exactly once per app process."""
+    global _bridge_started
+    with _bridge_start_lock:
+        if _bridge_started:
+            return
+        from kemtls_server_tcp import KEMTLSTCPServer
+        bridge = KEMTLSTCPServer(host="0.0.0.0", port=9999)
+        thread = threading.Thread(target=bridge.run, daemon=True, name="quantumshield-tcp-bridge")
+        thread.start()
+        _bridge_started = True
+
+
 @app.before_request
 def _start_tls_server_once():
-    global _tls_server_started, _bridge_started
+    global _tls_server_started
     if not _tls_server_started:
         with _tls_start_lock:
             if not _tls_server_started:
                 _tls_server_started = True
                 _generate_self_signed_cert()
                 threading.Thread(target=_run_tls_server, daemon=True).start()
-    # Start KEMTLS Transport Server (Native Proxy)
-    if not _bridge_started:
-        with _bridge_start_lock:
-            if not _bridge_started:
-                _bridge_started = True
-                try:
-                    import sys, os
-                    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-                    from kemtls_server_tcp import KEMTLSTCPServer
-                    legacy_server = KEMTLSTCPServer(host='0.0.0.0', port=9999)
-                    threading.Thread(target=legacy_server.run, daemon=True).start()
-                except Exception as _tcp_err:
-                    print(f"[KEMTLS-TCP] WARNING: Could not start native proxy auth server: {_tcp_err}")
+    try:
+        _start_kemtls_tcp_bridge_once()
+    except Exception:
+        app.logger.exception("Could not start native TCP prototype listener")
 
 if __name__ == "__main__":
     # Generate self-signed cert for TLS comparison endpoint
@@ -2505,15 +2382,12 @@ if __name__ == "__main__":
     # The transparent KEMTLS proxy has been merged directly into kemtls_server_tcp.py
     # Therefore, no external proxy needs to be launched here.
 
-    # Start Legacy KEMTLS TCP Server (for the Web Dashboard Login)
+    # Start the TCP listener once. The same idempotent helper is used by the
+    # before_request hook under Gunicorn, avoiding duplicate binds in local mode.
     try:
-        import sys, os
-        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        from kemtls_server_tcp import KEMTLSTCPServer
-        legacy_server = KEMTLSTCPServer(host='0.0.0.0', port=9999)
-        threading.Thread(target=legacy_server.run, daemon=True).start()
-    except Exception as _tcp_err:
-        print(f"[KEMTLS-TCP] WARNING: Could not start legacy auth server: {_tcp_err}")
+        _start_kemtls_tcp_bridge_once()
+    except Exception:
+        app.logger.exception("Could not start native TCP prototype listener")
 
     # Render sets the PORT environment variable; fallback to 9000 for local dev
     port = int(os.environ.get("PORT", 9000))
@@ -2525,7 +2399,7 @@ if __name__ == "__main__":
     print(f"Comparison at:     http://localhost:{port}/compare")
     print(f"Dashboard at:      http://localhost:{port}/dashboard")
     print(f"OIDC Discovery at: http://localhost:{port}/.well-known/openid-configuration")
-    print(f"Native KEMTLS Transport: tcp://0.0.0.0:9999 (Transparent OIDC over KEMTLS Bridge)")
+    print(f"Experimental pinned-key TCP OIDC prototype: tcp://0.0.0.0:9999")
 
     # We use gunicorn in production (via Dockerfile), but this is here for local dev
     app.run(host='0.0.0.0', port=port, debug=True, use_reloader=False)

@@ -3,8 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>QuantumShield · Post-Quantum vs Classical Security</title>
-    <meta name="description" content="Compare Classical TLS and Post-Quantum KEMTLS authentication side-by-side">
+    <title>QuantumShield · Experimental Cryptography Prototype</title>
+    <meta name="description" content="Explore experimental cryptographic components and OIDC transport demos">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
@@ -41,7 +41,7 @@
         <!-- Hero -->
         <section class="hero">
             <h1>Post-Quantum <span class="gradient-text">OpenID Connect</span></h1>
-            <p class="hero-sub">Experience the difference between classical TLS and quantum-resistant KEMTLS authentication. Choose your security model below.</p>
+            <p class="hero-sub">Explore experimental classical TLS and post-quantum cryptographic demonstrations. QuantumShield is a research prototype, not production security software or a TLS replacement.</p>
         </section>
 
         <!-- Mode Cards -->
@@ -50,7 +50,7 @@
             <a href="/tls-login" class="mode-card tls-card" id="tlsCard">
                 <div class="card-badge danger">
                     <i class="fas fa-exclamation-triangle"></i>
-                    Quantum Vulnerable
+                    Classical TLS Simulation
                 </div>
                 <div class="card-icon">
                     <i class="fas fa-lock"></i>
@@ -77,13 +77,13 @@
             <a href="/kemtls-login" class="mode-card kemtls-card" id="kemtlsCard">
                 <div class="card-badge success">
                     <i class="fas fa-shield-halved"></i>
-                    Quantum Safe
+                    Experimental Prototype
                 </div>
                 <div class="card-icon">
                     <i class="fas fa-atom"></i>
                 </div>
-                <h2>Post-Quantum KEMTLS</h2>
-                <p class="card-desc">Next-generation authentication with ML-KEM-768 + ML-DSA-65</p>
+                <h2>Post-Quantum Primitive Demo</h2>
+                <p class="card-desc">Experimental ML-KEM-768 and ML-DSA-65 components with path-specific limitations</p>
                 <div class="card-algorithms">
                     <span class="algo-chip pq"><i class="fas fa-cube"></i> ML-KEM-768</span>
                     <span class="algo-chip pq"><i class="fas fa-signature"></i> ML-DSA-65</span>
@@ -91,7 +91,7 @@
                     <span class="algo-chip pq"><i class="fas fa-shield"></i> AES-256-GCM</span>
                 </div>
                 <div class="card-footer">
-                    <span class="card-action">Login with KEMTLS <i class="fas fa-arrow-right"></i></span>
+                    <span class="card-action">Open Experimental Demo <i class="fas fa-arrow-right"></i></span>
                 </div>
             </a>
         </section>
@@ -100,7 +100,7 @@
         <section class="arch-section">
             <div class="arch-header" style="text-align: center; margin-bottom: 2.5rem;">
                 <h3 style="justify-content: center; font-size: 1.25rem;"><i class="fas fa-network-wired"></i> System Architecture Flow</h3>
-                <p style="color: var(--text-muted); font-size: 0.95rem; margin-top: 0.2rem;">End-to-End Post-Quantum Secure OpenID Connect Infrastructure</p>
+                <p style="color: var(--text-muted); font-size: 0.95rem; margin-top: 0.2rem;">Experimental OIDC and cryptographic demonstration architecture</p>
             </div>
             
             <div class="infra-wrapper">
@@ -125,7 +125,7 @@
 
                 <!-- Zone 2: Transport Layer -->
                 <div class="infra-zone secure-zone">
-                    <div class="zone-label kemtls-label"><i class="fas fa-shield-alt"></i> KEMTLS Secure Tunnel</div>
+                    <div class="zone-label kemtls-label"><i class="fas fa-shield-alt"></i> Experimental Encrypted Transport</div>
                     <div class="tunnel-stack">
                         <div class="stack-item">
                             <i class="fas fa-cube"></i>
@@ -192,7 +192,7 @@
 
         <!-- Footer -->
         <footer class="landing-footer">
-            <p>QuantumShield · Post-Quantum Secure OpenID Connect using KEMTLS</p>
+            <p>QuantumShield · Experimental cryptography and OIDC prototype</p>
         </footer>
     </div>
 </body>

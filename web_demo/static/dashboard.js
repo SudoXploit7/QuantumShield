@@ -185,8 +185,8 @@ async function loadInitialData() {
         {
             id: 'test-1',
             type: 'protocol',
-            name: 'Basic KEMTLS Handshake',
-            description: 'Tests the complete KEMTLS handshake — signature-less implicit auth via ML-KEM-768 decapsulation',
+            name: 'Local ML-KEM Key-Agreement Demo',
+            description: 'Exercises local ML-KEM encapsulation/decapsulation and shared-secret agreement; does not test peer authentication or a complete KEMTLS protocol',
             status: 'pending',
             config: {
                 kemAlgorithm: 'Kyber768',
@@ -245,7 +245,7 @@ async function loadInitialData() {
             id: 'test-6',
             type: 'protocol',
             name: 'OIDC over KEMTLS',
-            description: 'Tests OpenID Connect authentication flow over KEMTLS channel',
+            description: 'Tests the experimental encrypted OIDC transport prototype; not a standards-compliant TLS/KEMTLS certification test',
             status: 'pending',
             config: {
                 kemAlgorithm: 'Kyber768',
@@ -913,149 +913,31 @@ function showToast(type, message) {
 // Add some initial logs
 setTimeout(() => {
     addLogEntry({ level: 'info', source: 'system', message: 'Dashboard initialized' });
-    addLogEntry({ level: 'info', source: 'server', message: 'KEMTLS server ready' });
+    addLogEntry({ level: 'info', source: 'server', message: 'Experimental QuantumShield transport prototype ready' });
 }, 500);
 
-// ── KEMTLS vs PQ-TLS Live Benchmark ──────────────────────────────────
-async function runPQTLSComparison() {
-    const btn = document.getElementById('runBenchmarkBtn');
-    const statusBanner = document.getElementById('benchmarkStatus');
+// ── Retired protocol-comparison benchmark ───────────────────────────
+function runPQTLSComparison() {
+    const status = document.getElementById('benchmarkStatus');
     const statusText = document.getElementById('benchmarkStatusText');
-    const spinner = document.getElementById('benchmarkSpinner');
-    const resultsPanel = document.getElementById('benchmarkResults');
-    const emptyState = document.getElementById('benchmarkEmpty');
-
-    // Show running state
-    btn.disabled = true;
-    btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Running…';
-    statusBanner.style.display = 'block';
-    statusText.textContent = 'Running 1000 iterations — ML-KEM-768 (handshake, no signatures) + ML-DSA-65 (OIDC JWT signing only) — (~60–90s)';
-    spinner.className = 'fas fa-spinner fa-spin';
-    resultsPanel.style.display = 'none';
-    emptyState.style.display = 'none';
-
-    addLogEntry({ level: 'info', source: 'benchmark', message: 'Starting live KEMTLS vs PQ-TLS comparison (1000 iterations, 20 warmup)…' });
-
-    try {
-        const response = await authenticatedFetch('/api/benchmark/pqtls-comparison', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({})
-        });
-
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const result = await response.json();
-
-        if (!result.success) throw new Error(result.error || 'Benchmark failed');
-
-        const d = result.data;
-        // Normalise: Python uses 'pqtls_emulated', JS expects 'pqtls'
-        if (d.pqtls_emulated && !d.pqtls) d.pqtls = d.pqtls_emulated;
-        // Compute advantage % if not provided
-        if (d.kemtls_advantage_ms != null && !d.kemtls_advantage_pct) {
-            d.kemtls_advantage_pct = (d.kemtls_advantage_ms / d.pqtls.mean_ms) * 100;
-        }
-
-        // ── Render bar chart ──────────────────────────────────────────
-        const barsContainer = document.getElementById('barsContainer');
-        const maxMean = Math.max(d.kemtls.mean_ms, d.pqtls.mean_ms);
-
-        const protocols = [
-            { label: 'KEMTLS (this project measured)', key: 'kemtls', color: 'linear-gradient(90deg,#4f8ef7,#7c3aed)' },
-            { label: 'PQ-TLS (emulated/modelled not measured)', key: 'pqtls', color: 'linear-gradient(90deg,#f59e0b,#ef4444)' }
-        ];
-
-        barsContainer.innerHTML = protocols.map(p => {
-            const pct = Math.round((d[p.key].mean_ms / maxMean) * 100);
-            return `
-                <div>
-                    <div style="display:flex; justify-content:space-between; margin-bottom:0.4rem; font-size:0.9rem;">
-                        <span style="font-weight:600">${p.label}</span>
-                        <span style="color:var(--text-muted)">${d[p.key].mean_ms.toFixed(3)} ms</span>
-                    </div>
-                    <div style="background:var(--bg-tertiary,#1e293b); border-radius:6px; overflow:hidden; height:28px">
-                        <div class="bench-bar" data-pct="${pct}" style="
-                            height:100%; width:0%; background:${p.color};
-                            border-radius:6px; transition:width 0.9s cubic-bezier(.4,0,.2,1);
-                            display:flex; align-items:center; padding-left:10px;
-                            font-size:0.78rem; font-weight:600; color:#fff;
-                        ">${pct}%</div>
-                    </div>
-                </div>
-            `;
-        }).join('');
-
-        // Animate bars after render
-        setTimeout(() => {
-            document.querySelectorAll('.bench-bar').forEach(bar => {
-                bar.style.width = bar.dataset.pct + '%';
-            });
-        }, 50);
-
-        // ── Render stats table ────────────────────────────────────────
-        const tbody = document.getElementById('benchmarkTableBody');
-        tbody.innerHTML = protocols.map(p => `
-            <tr style="border-bottom:1px solid var(--border-color)">
-                <td style="padding:0.65rem 0.5rem; font-weight:600">${p.label}</td>
-                <td style="padding:0.65rem 0.5rem; text-align:right">${d[p.key].mean_ms.toFixed(3)}</td>
-                <td style="padding:0.65rem 0.5rem; text-align:right">${d[p.key].median_ms.toFixed(3)}</td>
-                <td style="padding:0.65rem 0.5rem; text-align:right">${d[p.key].stdev_ms.toFixed(3)}</td>
-                <td style="padding:0.65rem 0.5rem; text-align:right">${d[p.key].min_ms.toFixed(3)}</td>
-                <td style="padding:0.65rem 0.5rem; text-align:right">${d[p.key].max_ms.toFixed(3)}</td>
-            </tr>
-        `).join('');
-
-        // ── Advantage callout ─────────────────────────────────────────
-        const adv = d.kemtls_advantage_ms.toFixed(3);
-        const pctFaster = d.kemtls_advantage_pct.toFixed(1);
-        document.getElementById('advantageCallout').innerHTML =
-            `<strong>KEMTLS is ${adv} ms faster</strong> than PQ-TLS per handshake 
-             <strong>${pctFaster}% improvement</strong> by eliminating the TLS CertificateVerify RTT 
-             (per Wiggers 2020 §4).`;
-
-        // ── Modelled/not-measured disclaimer ─────────────────────────
-        const disclaimerId = 'pqtls-modelled-disclaimer';
-        if (!document.getElementById(disclaimerId)) {
-            const disclaimer = document.createElement('div');
-            disclaimer.id = disclaimerId;
-            disclaimer.style.cssText = `
-                margin-top:1rem; padding:10px 14px;
-                background:rgba(245,158,11,0.08);
-                border:1px solid rgba(245,158,11,0.35);
-                border-radius:8px; font-size:0.78rem;
-                color:#94a3b8; line-height:1.6;
-                display:flex; gap:10px; align-items:flex-start;
-            `;
-            disclaimer.innerHTML = `
-                <i class="fas fa-triangle-exclamation" style="color:#f59e0b;margin-top:2px;flex-shrink:0;"></i>
-                <span>
-                    <strong style="color:#f59e0b;">PQ-TLS figures are MODELLED, not measured.</strong>
-                    There is no live PQ-TLS implementation in this project. The PQ-TLS column is
-                    emulated by adding one extra ML-DSA-65 Sign+Verify round (the
-                    <em>CertificateVerify</em> message that PQ-TLS requires but KEMTLS eliminates)
-                    on top of real KEMTLS measurements, following Wiggers 2020 §4.
-                    Reference numbers from Schardong et al. (IEEE/ACM 2023) are cited for context only.
-                    KEMTLS measurements ARE real (liboqs ML-KEM-768 + ML-DSA-65).
-                </span>
-            `;
-            resultsPanel.appendChild(disclaimer);
-        }
-
-        // Show results
-        resultsPanel.style.display = 'block';
-        statusBanner.style.display = 'none';
-
-        addLogEntry({ level: 'info', source: 'benchmark', message: `✓ Complete KEMTLS advantage: ${adv} ms (${pctFaster}% faster)` });
-        showToast('success', `Benchmark done KEMTLS is ${adv} ms faster`);
-
-    } catch (err) {
-        statusText.textContent = `Error: ${err.message}`;
-        spinner.className = 'fas fa-exclamation-circle';
-        addLogEntry({ level: 'error', source: 'benchmark', message: `Benchmark failed: ${err.message}` });
-        showToast('error', `Benchmark failed: ${err.message}`);
-    } finally {
-        btn.disabled = false;
-        btn.innerHTML = '<i class="fas fa-redo"></i> Run Again';
+    const empty = document.getElementById('benchmarkEmpty');
+    const results = document.getElementById('benchmarkResults');
+    if (results) results.style.display = 'none';
+    if (empty) empty.style.display = 'block';
+    if (status) status.style.display = 'block';
+    if (statusText) {
+        statusText.textContent = 'The old TLS-vs-KEMTLS protocol comparison was withdrawn. Run `python metrics/benchmark.py` locally for primitive and component-operation measurements only; these are not protocol benchmarks.';
+    }
+    addLogEntry({
+        level: 'warning',
+        source: 'benchmark',
+        message: 'Protocol comparison is withdrawn; only primitive/component measurements are supported.'
+    });
+    showToast('warning', 'Protocol comparison withdrawn; see BENCHMARKS.md');
+    const button = document.getElementById('runBenchmarkBtn');
+    if (button) {
+        button.disabled = true;
+        button.textContent = 'Protocol comparison withdrawn';
     }
 }
 

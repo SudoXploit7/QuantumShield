@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-KEMTLS End-to-End OIDC Test -- TCP Transport Layer
+Experimental TCP OIDC End-to-End Test
 
-Starts a KEMTLS TCP server in a background thread, runs the full OIDC
-authorization-code flow through the KEMTLS client, and asserts every step
-succeeded with real post-quantum cryptography (ML-KEM-768 + ML-DSA-65).
+Starts the experimental TCP server and exercises an OIDC authorization-code
+flow. It requires liboqs, the Flask server/bridge configuration, test-user
+environment variables, and an independently provisioned server-key pin.
+This is not a standards-conformance test or production security certification.
 
-This demonstrates true transport-layer KEMTLS replacing TLS for OIDC:
-  1. KEMTLS handshake (ML-KEM-768 key exchange + ML-DSA-65 auth)
-  2. OIDC Authorization Request -> Authorization Code (over KEMTLS)
-  3. OIDC Token Request -> ID Token (ML-DSA-65 signed JWT, over KEMTLS)
+This demonstrates the experimental pinned-key TCP channel and OIDC-style flow:
+  1. Pinned ML-KEM server identity check and transcript-bound Finished MACs
+  2. OIDC-style authorization code with PKCE S256
+  3. ML-DSA-signed ID/access token issuance
 
 Usage:
     python test_kemtls_oidc_e2e.py
@@ -32,12 +33,18 @@ TEST_PORT = 19998  # Avoid conflict with default 9999
 def run_e2e_test():
     """Run the full OIDC-over-KEMTLS end-to-end test."""
     print("\n" + "=" * 70)
-    print("KEMTLS END-TO-END OIDC TEST -- TCP Transport Layer")
+    print("EXPERIMENTAL TCP OIDC END-TO-END TEST")
     print("=" * 70)
-    print("This test starts a real KEMTLS TCP server and runs the complete")
-    print("OIDC authorization-code flow through the KEMTLS encrypted channel.")
-    print("ALL cryptography is REAL (ML-KEM-768 + ML-DSA-65 via liboqs).")
+    print("This test starts the experimental TCP server and runs the")
+    print("configured OIDC authorization-code flow over its encrypted channel.")
+    print("Cryptographic primitives use liboqs; this is not a protocol security certification.")
     print("=" * 70 + "\n")
+
+    test_username = os.environ.get("QUANTUMSHIELD_TEST_USERNAME", "").strip()
+    test_password = os.environ.get("QUANTUMSHIELD_TEST_PASSWORD", "")
+    if not test_username or not test_password:
+        print("[SKIP] Set QUANTUMSHIELD_TEST_USERNAME and QUANTUMSHIELD_TEST_PASSWORD to run this integration test.")
+        return False
 
     # -- Start server ---------------------------------------------------
     print("[TEST] Starting KEMTLS TCP server on port", TEST_PORT)
@@ -60,8 +67,9 @@ def run_e2e_test():
         # Step 2: OIDC Authorization
         print("[TEST] Step 2: OIDC Authorization Request (over KEMTLS)...")
         auth_response = client.authorize(
-            username='alice',
-            client_id='e2e_test_client',
+            username=test_username,
+            client_id='tcp_test_client',
+            password=test_password,
             state='e2e_test_state_42'
         )
         assert auth_response.get('status') == 'success', \
@@ -74,7 +82,7 @@ def run_e2e_test():
         print("[TEST] Step 3: OIDC Token Exchange (over KEMTLS)...")
         token_response = client.get_token(
             auth_code=auth_code,
-            client_id='e2e_test_client'
+            client_id='tcp_test_client'
         )
         assert token_response.get('status') == 'success', \
             f"Token exchange failed: {token_response}"
@@ -85,12 +93,12 @@ def run_e2e_test():
 
         # -- Summary ---------------------------------------------------
         print("=" * 70)
-        print("E2E TEST PASSED -- All Assertions Passed")
+        print("EXPERIMENTAL TCP/OIDC INTEGRATION TEST PASSED -- All Assertions Passed")
         print("=" * 70)
-        print(f"  [PASS] KEMTLS Handshake:    ML-KEM-768 + ML-DSA-65 (REAL)")
+        print(f"  [PASS] Pinned TCP key exchange and Finished-MAC checks")
         print(f"  [PASS] OIDC Authorize:      Authorization code issued over KEMTLS")
         print(f"  [PASS] OIDC Token:          ML-DSA-65 signed JWT over KEMTLS")
-        print(f"  [PASS] Transport:           Raw TCP (NO TLS)")
+        print(f"  [PASS] Transport:           Experimental raw TCP (keep HTTPS/TLS for public traffic)")
         print(f"  [PASS] Encryption:          AES-256-GCM (KEM-derived key)")
         print(f"  [PASS] ID Token preview:    {id_token[:60]}...")
         print("=" * 70 + "\n")

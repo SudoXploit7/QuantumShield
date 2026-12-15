@@ -55,4 +55,17 @@ __pycache__/
 
 # Benchmark/temp outputs
 *.csv
-*.json
+# Secrets and local key material
+.env*
+!.env.example
+*.pem
+*.key
+*identity*.json
+*signing*keys*.json
+*.lock
+
+# Persistent local cryptographic identity/key files
+*_identity.json
+*token_signing*.json
+*handshake_signing*.json
+*private_key*.json
