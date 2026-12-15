@@ -4,7 +4,7 @@ Real Post-Quantum Cryptographic Primitives for KEMTLS + OIDC.
 This module uses liboqs (Open Quantum Safe) for REAL:
   - ML-KEM-768 (Kyber768) KEM  (key encapsulation)
   - ML-DSA-65  (Dilithium3) digital signatures
-  - KEMTLS handshake protocol with implicit authentication (Signature-less)
+  - ML-KEM key-exchange demonstration (not a complete authenticated KEMTLS implementation)
   - PQ-JWT token service (OIDC-compatible ID Tokens)
 
 NO SIMULATION — All cryptographic operations are performed by
@@ -54,10 +54,13 @@ def _b64url_decode(s: str) -> bytes:
 
 class RealKEMTLS:
     """
-    Real KEMTLS handshake using NIST post-quantum primitives.
-    Signature-less implementation (Implicit Authentication).
+    Local ML-KEM key-exchange demonstration using real post-quantum primitives.
 
-    Reference: Wiggers, T. (2020). "KEMTLS: Post-Quantum TLS without Signatures."
+    SECURITY LIMITATION:
+    perform_handshake() runs both KEM roles in one process. It demonstrates
+    encapsulation/decapsulation and shared-secret agreement only. It does not
+    implement a peer-to-peer Finished-MAC exchange and does not authenticate a
+    remote server. Do not describe this method as a complete KEMTLS handshake.
     """
 
     def __init__(self):
@@ -67,7 +70,11 @@ class RealKEMTLS:
 
     def perform_handshake(self) -> dict:
         """
-        Execute a complete KEMTLS handshake (Signature-less).
+        Demonstrate local ML-KEM encapsulation and decapsulation.
+
+        This method does not exchange a Finished message with a remote peer.
+        Its success value means only that the two locally computed shared
+        secrets match; it is not evidence of peer authentication.
         """
         steps = []
         total_start = time.perf_counter()
@@ -136,22 +143,25 @@ class RealKEMTLS:
         
         steps.append({
             "step": 3,
-            "name": "ServerDecap & Finished",
+            "name": "ServerDecap (local demonstration)",
             "description": (
-                "Server decapsulates ciphertext and sends Finished MAC. "
-                "Authentication is implicit — only the server holding the "
-                "ML-KEM-768 secret key can decapsulate the ciphertext, "
-                "proving identity without a signature."
+                "The local demonstration decapsulates the ciphertext and "
+                "compares the client-side and server-side shared secrets. "
+                "No Finished message is sent to or verified by an independent peer."
             ),
             "direction": "server -> client",
             "duration_ms": round(step3_time, 3),
             "data": {
-                "operation": "KEM Decapsulation + HMAC (REAL)",
+                "operation": "KEM Decapsulation (REAL; local demonstration only)",
                 "shared_secret_match": secrets_match,
-                "transcript_binding": "SHA3-256(nonces || kem_pk || ciphertext)",
-                "finished_mac": "HMAC-SHA3-256(channel_key, transcript_hash)",
-                "implicit_auth": "PROVEN",
-                "note": "Authentication is implicit — only the server holding the ML-KEM-768 secret key can decapsulate the ciphertext, proving identity without a signature."
+                "transcript_hash_constructed": "SHA3-256(client_random || server_random || kem_pk || ciphertext)",
+                "finished_mac": "NOT IMPLEMENTED",
+                "implicit_auth": "NOT ESTABLISHED",
+                "note": (
+                    "This is a single-process key-agreement demonstration. "
+                    "No keyed Finished MAC is computed or verified, and no "
+                    "remote peer identity is authenticated."
+                )
             }
         })
 
@@ -159,13 +169,17 @@ class RealKEMTLS:
 
         return {
             "success": secrets_match,
-            "protocol": "KEMTLS (Signature-less)",
+            "protocol": "ML-KEM key-exchange demonstration (not complete KEMTLS)",
             "kem_algorithm": KEM_ALG,
             "symmetric_cipher": "AES-256-GCM",
             "total_duration_ms": round(total_time, 3),
             "steps": steps,
             "nist_security_level": 3,
             "real_crypto": True,
+            "protocol_complete": False,
+            "finished_mac_implemented": False,
+            "server_authenticated": False,
+            "success_meaning": "Local client/server shared-secret comparison only; not peer authentication.",
             "mutual_auth": False,
             "forward_secrecy": False, # Basic KEMTLS with long-term key has limited FS unless ephemeral keys are added
             "_shared_secret": shared_secret_server.hex(),
@@ -175,8 +189,13 @@ class RealKEMTLS:
 
     def perform_handshake_with_client_auth(self) -> dict:
         """
-        KEMTLS with Client Authentication (KEMTLS-PDK mutual auth).
-        Updated for signature-less server authentication.
+        Demonstrate a second, local ML-KEM key exchange.
+
+        SECURITY LIMITATION:
+        Both encapsulation and decapsulation occur inside this process. The
+        server does not receive and verify a client Finished/key-confirmation
+        message. Therefore this method does NOT establish mutual authentication
+        and must not be described as a completed KEMTLS-PDK handshake.
         """
         base_result = self.perform_handshake()
         if not base_result["success"]:
@@ -194,7 +213,7 @@ class RealKEMTLS:
         steps.append({
             "step": 4,
             "name": "ClientAuthKeyExchange",
-            "description": f"Client sends ephemeral KEM public key for mutual authentication ({KEM_ALG})",
+            "description": f"Local demo generates an ephemeral client KEM public key ({KEM_ALG}); no remote client authentication occurs",
             "direction": "client → server",
             "duration_ms": round(step4_time, 3),
             "data": {
@@ -230,12 +249,18 @@ class RealKEMTLS:
         steps.append({
             "step": 6,
             "name": "MutualBind",
-            "description": "Both sides blend secrets → bidirectional secure channel established",
+            "description": (
+                "The local demo compares the client-decapsulated secret with "
+                "the server's locally held secret. This is key-agreement "
+                "consistency checking, not proof of client identity to a server."
+            ),
             "direction": "client",
             "duration_ms": round(step6_time, 3),
             "data": {
-                "operation": "Key Blending (SHA3-256)",
-                "mutual_auth_success": mutual_success,
+                "operation": "Local KEM secret comparison and key blending (SHA3-256)",
+                "mutual_auth_success": False,
+                "shared_secret_match": mutual_success,
+                "authentication_status": "NOT ESTABLISHED",
                 "channel_cipher": "AES-256-GCM",
             }
         })
@@ -244,14 +269,19 @@ class RealKEMTLS:
 
         return {
             "success": mutual_success,
-            "protocol": "KEMTLS-PDK (Mutual Auth)",
+            "protocol": "Local bidirectional KEM key-agreement demonstration (not authenticated KEMTLS-PDK)",
             "kem_algorithm": KEM_ALG,
             "symmetric_cipher": "AES-256-GCM",
             "total_duration_ms": round(base_result["total_duration_ms"] + extra_ms, 3),
             "steps": steps,
             "nist_security_level": 3,
             "real_crypto": True,
-            "mutual_auth": True,
+            "protocol_complete": False,
+            "mutual_auth": False,
+            "mutual_auth_demo": True,
+            "authentication_status": "NOT ESTABLISHED",
+            "shared_secret_match": mutual_success,
+            "success_meaning": "Local key-agreement comparison only; no client authentication proof was verified by a remote server.",
             "_shared_secret": blended_key.hex(),
         }
 
