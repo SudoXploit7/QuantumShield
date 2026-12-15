@@ -1,0 +1,85 @@
+
+name: QuantumShield Security CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build liboqs and run tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    env:
+      LD_LIBRARY_PATH: /usr/local/lib
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+          cache: pip
+          cache-dependency-path: web_demo/requirements.txt
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            git \
+            libssl-dev \
+            pkg-config \
+            python3-dev
+
+      - name: Build liboqs
+        run: |
+          git clone --depth 1 --branch 0.9.0 \
+            https://github.com/open-quantum-safe/liboqs.git \
+            /tmp/liboqs
+
+          cmake -S /tmp/liboqs -B /tmp/liboqs/build \
+            -DOQS_USE_OPENSSL=OFF \
+            -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_INSTALL_PREFIX=/usr/local
+
+          cmake --build /tmp/liboqs/build --parallel 2
+          sudo cmake --install /tmp/liboqs/build
+          echo "/usr/local/lib" | sudo tee /etc/ld.so.conf.d/liboqs.conf
+          sudo ldconfig
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install -r web_demo/requirements.txt
+          python -m pip install pytest psutil
+
+      - name: Verify cryptographic library
+        run: |
+          python -c "import oqs; print('liboqs Python binding available')"
+          python -c "import cryptography; print('cryptography available')"
+
+      - name: Check Python syntax
+        run: |
+          python -m compileall -q .
+
+      - name: Check Git whitespace
+        run: |
+          git diff --check
+
+      - name: Run automated security tests
+        run: |
+          python -m pytest -q -ra \
+            -W error::pytest.PytestReturnNotNoneWarning
