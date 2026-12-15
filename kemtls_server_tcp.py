@@ -89,6 +89,39 @@ class KEMTLSTCPServer:
         # Instantiate once at server startup and reuse across all connections.
         self.handshake = KEMTLSHandshake()
 
+    def _inject_internal_proxy_headers(self, http_request: bytes) -> bytes:
+        """Add server-controlled headers before forwarding to local Flask.
+
+        Any X-KEMTLS-Session or X-KEMTLS-Proxy-Token fields supplied by the
+        remote TCP client are removed first. Only this server process may add
+        the trusted proxy token used by Flask's OIDC route guard.
+        """
+        token = os.environ.get("QUANTUMSHIELD_INTERNAL_PROXY_TOKEN", "").strip()
+        if len(token) < 32:
+            raise RuntimeError("Internal proxy token is not configured")
+
+        if not isinstance(http_request, bytes) or b"\r\n\r\n" not in http_request:
+            raise ValueError("Malformed HTTP request from KEMTLS client")
+
+        header_block, body = http_request.split(b"\r\n\r\n", 1)
+        lines = header_block.split(b"\r\n")
+        if not lines or not lines[0]:
+            raise ValueError("HTTP request line is missing")
+
+        reserved = {b"x-kemtls-session", b"x-kemtls-proxy-token"}
+        safe_lines = [lines[0]]
+        for line in lines[1:]:
+            if not line:
+                continue
+            header_name = line.split(b":", 1)[0].strip().lower()
+            if header_name in reserved:
+                continue
+            safe_lines.append(line)
+
+        safe_lines.append(b"X-KEMTLS-Session: true")
+        safe_lines.append(b"X-KEMTLS-Proxy-Token: " + token.encode("ascii"))
+        return b"\r\n".join(safe_lines) + b"\r\n\r\n" + body
+
     def _send_message(self, conn, message):
         data = json.dumps(message).encode('utf-8')
         conn.sendall(struct.pack('!I', len(data)) + data)
@@ -292,9 +325,11 @@ class KEMTLSTCPServer:
 
             print(f"[SERVER] Request #{request_num} — handling...")
 
-            if b'\r\n' in http_request:
-                parts = http_request.split(b'\r\n', 1)
-                http_request = parts[0] + b'\r\nX-KEMTLS-Session: true\r\n' + parts[1]
+            try:
+                http_request = self._inject_internal_proxy_headers(http_request)
+            except Exception as e:
+                print(f"[SERVER] Refusing untrusted/malformed HTTP relay request: {e}")
+                break
 
             try:
                 flask_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
