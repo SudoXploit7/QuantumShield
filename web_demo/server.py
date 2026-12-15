@@ -77,17 +77,14 @@ app.config['PERMANENT_SESSION_LIFETIME'] = 900  # 15 minutes
 
 # Authenticate the local TCP-to-Flask bridge. This secret is never sent to
 # browsers or remote clients; kemtls_server_tcp.py injects it only when
-# forwarding a request over the loopback connection to this Flask process.
-# For multi-process deployments, configure the same strong value in
-# QUANTUMSHIELD_INTERNAL_PROXY_TOKEN for every worker.
+# forwarding a request to this Flask process. Configure the SAME value for
+# the Flask process and TCP bridge through the deployment environment.
+# Generate a value with: python -c "import secrets; print(secrets.token_hex(32))"
 _INTERNAL_PROXY_TOKEN_ENV = "QUANTUMSHIELD_INTERNAL_PROXY_TOKEN"
 _INTERNAL_PROXY_TOKEN = os.environ.get(_INTERNAL_PROXY_TOKEN_ENV, "").strip()
-if not _INTERNAL_PROXY_TOKEN:
-    _INTERNAL_PROXY_TOKEN = os.urandom(32).hex()
-    os.environ[_INTERNAL_PROXY_TOKEN_ENV] = _INTERNAL_PROXY_TOKEN
 if len(_INTERNAL_PROXY_TOKEN) < 32:
     raise RuntimeError(
-        "QUANTUMSHIELD_INTERNAL_PROXY_TOKEN must contain at least 32 characters"
+        "Set QUANTUMSHIELD_INTERNAL_PROXY_TOKEN to a strong secret of at least 32 characters"
     )
 
 # ── Global error logging handler ─────────────────────────────────────
