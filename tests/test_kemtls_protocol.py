@@ -149,12 +149,13 @@ def test_kemtls_protocol():
     verified = verifier.verify(transcript_hash, signature, server_sig_pk)
     timings['verify'] = (time.perf_counter() - t0) * 1000
 
-    if verified:
-        print(f"[CLIENT] ✓ Signature verified with REAL {SIG_ALG}")
-        print(f"[CLIENT] ✓ Server authenticated successfully")
-    else:
-        print(f"[CLIENT] ✗ Signature verification failed!")
-        return False
+    # A failed cryptographic verification MUST fail the test.
+    # Pytest ignores a test function's return value, so never return False here.
+    if not verified:
+        raise AssertionError(f"FATAL: {SIG_ALG} signature verification failed")
+
+    print(f"[CLIENT] ✓ Signature verified with REAL {SIG_ALG}")
+    print(f"[CLIENT] ✓ Server authenticated successfully")
 
     print(f"         Time: {timings['verify']:.3f} ms")
 
@@ -237,7 +238,6 @@ def test_kemtls_protocol():
     print(f"  Total handshake: {len(server_kem_pk) + len(server_sig_pk) + len(ciphertext) + len(signature)} bytes")
     print("\n" + "=" * 70)
 
-    return True
 
 
 def explain_tls_replacement():
@@ -282,14 +282,18 @@ def explain_tls_replacement():
     print("\n" + "=" * 70)
 
 
-if __name__ == '__main__':
+def main() -> int:
+    """Run the protocol test and return a process status code."""
     try:
-        success = test_kemtls_protocol()
-
-        if success:
-            explain_tls_replacement()
-
-    except Exception as e:
-        print(f"\n[ERROR] Test failed: {e}")
+        test_kemtls_protocol()
+        explain_tls_replacement()
+        return 0
+    except Exception as exc:
+        print(f"\n[ERROR] Test failed: {exc}")
         import traceback
         traceback.print_exc()
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
