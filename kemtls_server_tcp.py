@@ -85,9 +85,28 @@ class KEMTLSTCPServer:
         self.port = port
         self.token_service = PQTokenService(issuer="https://quantumshield.local")
         
-        # KEMTLS: The server's identity is its long-term KEM key (Wiggers §3)
-        # Instantiate once at server startup and reuse across all connections.
+        # Persistent KEM identity: clients must pin this public key out-of-band.
         self.handshake = KEMTLSHandshake()
+        pin_name = "QUANTUMSHIELD_TCP_SERVER_KEM_PK_HEX"
+        configured_pin = os.environ.get(pin_name, "").strip()
+        if configured_pin:
+            try:
+                configured_pin_bytes = bytes.fromhex(configured_pin)
+            except ValueError as exc:
+                raise RuntimeError(f"{pin_name} must contain valid hexadecimal") from exc
+            if not hmac.compare_digest(configured_pin_bytes, self.handshake.server_pk):
+                raise RuntimeError(
+                    f"{pin_name} does not match the persistent TCP server KEM identity"
+                )
+        else:
+            # This supports clients running inside this same trusted process.
+            # Remote clients must configure the pin independently out-of-band.
+            os.environ[pin_name] = self.handshake.server_pk_hex
+
+        print(f"[KEMTLS TCP] Persistent identity file: {self.handshake.key_file}")
+        print(f"[KEMTLS TCP] Server KEM public key (provision this pin to clients securely):")
+        print(self.handshake.server_pk_hex)
+        print(f"[KEMTLS TCP] Public-key fingerprint (SHA-256): {self.handshake.fingerprint}")
 
     def _inject_internal_proxy_headers(self, http_request: bytes) -> bytes:
         """Add server-controlled headers before forwarding to local Flask.
@@ -122,22 +141,35 @@ class KEMTLSTCPServer:
         safe_lines.append(b"X-KEMTLS-Proxy-Token: " + token.encode("ascii"))
         return b"\r\n".join(safe_lines) + b"\r\n\r\n" + body
 
+    @staticmethod
+    def _recv_exact(conn, size):
+        chunks = bytearray()
+        while len(chunks) < size:
+            chunk = conn.recv(size - len(chunks))
+            if not chunk:
+                raise ConnectionError("Connection closed while receiving a framed message")
+            chunks.extend(chunk)
+        return bytes(chunks)
+
     def _send_message(self, conn, message):
-        data = json.dumps(message).encode('utf-8')
-        conn.sendall(struct.pack('!I', len(data)) + data)
+        data = json.dumps(message, separators=(",", ":")).encode("utf-8")
+        if len(data) > 1_048_576:
+            raise ValueError("TCP KEMTLS message exceeds the 1 MiB limit")
+        conn.sendall(struct.pack("!I", len(data)) + data)
 
     def _recv_message(self, conn):
-        raw = conn.recv(4)
-        if not raw:
+        try:
+            raw = self._recv_exact(conn, 4)
+        except ConnectionError:
             return None
-        length = struct.unpack('!I', raw)[0]
-        data = b''
-        while len(data) < length:
-            chunk = conn.recv(min(length - len(data), 4096))
-            if not chunk:
-                raise ConnectionError("Connection closed while receiving")
-            data += chunk
-        return json.loads(data.decode('utf-8'))
+        length = struct.unpack("!I", raw)[0]
+        if length <= 0 or length > 1_048_576:
+            raise ValueError("Invalid TCP KEMTLS frame length")
+        data = self._recv_exact(conn, length)
+        message = json.loads(data.decode("utf-8"))
+        if not isinstance(message, dict):
+            raise ValueError("TCP KEMTLS message must be a JSON object")
+        return message
 
     def _perform_kemtls_handshake(self, conn, addr):
         print(f"\n{'='*60}")
@@ -147,12 +179,12 @@ class KEMTLSTCPServer:
         # STEP 1: Server sends long-term KEM public key + server_nonce
         server_hello = self.handshake.server_hello()
         server_nonce = os.urandom(32).hex()
-        # KEMTLS: authentication is implicit via KEM decapsulation — no signature needed (Wiggers 2020)
         self._send_message(conn, {
             'type': 'SERVER_HELLO',
-            'kem_pk':      server_hello['kem_pk'].hex(),
+            'kem_pk': server_hello['kem_pk'].hex(),
             'server_nonce': server_nonce,
-            'kem_algorithm': KEM_ALG,
+            'kem_algorithm': server_hello['kem_algorithm'],
+            'key_fingerprint_sha256': self.handshake.fingerprint,
         })
         print(f"[1/7] Sent SERVER_HELLO — Long-term KEM pk: {len(server_hello['kem_pk'])} bytes")
 
@@ -161,8 +193,23 @@ class KEMTLSTCPServer:
         if not client_msg or client_msg.get('type') != 'CLIENT_KEM':
             raise ValueError("Expected CLIENT_KEM message")
 
-        ciphertext   = bytes.fromhex(client_msg['ciphertext'])
+        ciphertext_hex = client_msg.get('ciphertext')
         client_nonce = client_msg.get('client_nonce', '')
+        if not isinstance(ciphertext_hex, str) or not isinstance(client_nonce, str):
+            raise ValueError("CLIENT_KEM ciphertext and nonce must be strings")
+        try:
+            ciphertext = bytes.fromhex(ciphertext_hex)
+            nonce_bytes = bytes.fromhex(client_nonce)
+        except ValueError as exc:
+            raise ValueError("CLIENT_KEM contains malformed hexadecimal data") from exc
+        expected_ct_len = self.handshake.kem.details["length_ciphertext"]
+        if len(ciphertext) != expected_ct_len:
+            raise ValueError("CLIENT_KEM ciphertext has an invalid length")
+        if len(nonce_bytes) != 32:
+            raise ValueError("CLIENT_KEM client_nonce must be 32 bytes")
+        # Normalize before replay tracking so uppercase/lowercase hex cannot
+        # represent the same nonce as two different cache entries.
+        client_nonce = nonce_bytes.hex()
         print(f"[2/7] Received CLIENT_KEM — Ciphertext: {len(ciphertext)} bytes")
 
         # STEP 3: Replay protection
@@ -183,13 +230,23 @@ class KEMTLSTCPServer:
 
         # STEP 5: Check for CLIENT_AUTH_KEY — KEMTLS-PDK mutual authentication
         client_auth_msg = self._recv_message(conn)
-        if client_auth_msg and client_auth_msg.get('type') == 'CLIENT_AUTH_KEY':
-            client_auth_pk = bytes.fromhex(client_auth_msg['client_kem_pk'])
-            print(f"[5/7] Received CLIENT_AUTH_KEY — mutual auth requested")
+        if not client_auth_msg:
+            raise ConnectionError("Client disconnected before authentication mode selection")
 
+        if client_auth_msg.get('type') == 'CLIENT_AUTH_KEY':
+            client_auth_pk_hex = client_auth_msg.get('client_kem_pk')
+            if not isinstance(client_auth_pk_hex, str):
+                raise ValueError("CLIENT_AUTH_KEY is missing client_kem_pk")
+            try:
+                client_auth_pk = bytes.fromhex(client_auth_pk_hex)
+            except ValueError as exc:
+                raise ValueError("CLIENT_AUTH_KEY contains malformed public key") from exc
             import oqs as _oqs_ma
             srv_client_kem = _oqs_ma.KeyEncapsulation(KEM_ALG)
+            if len(client_auth_pk) != srv_client_kem.details["length_public_key"]:
+                raise ValueError("CLIENT_AUTH_KEY public key has an invalid length")
             client_ciphertext, server_client_ss = srv_client_kem.encap_secret(client_auth_pk)
+            srv_client_kem.free()
             self._send_message(conn, {
                 'type':              'SERVER_AUTH_ENCAP',
                 'client_ciphertext': client_ciphertext.hex(),
@@ -199,12 +256,14 @@ class KEMTLSTCPServer:
             blended_secret = shared_secret + server_client_ss
             channel = SecureChannel(shared_secret=blended_secret, salt=ciphertext[:32], info=b"kemtls-pdk v1 mutual channel key")
             channel_key = channel.key
-            mutual_auth = True
-        else:
-            print(f"[5/7] Using KEMTLS single-sided authentication")
+            client_key_confirmation = True
+        elif client_auth_msg.get('type') == 'CLIENT_AUTH_SKIP':
+            print("[5/7] Client requested server-only authentication")
             channel = SecureChannel(shared_secret=shared_secret, salt=ciphertext[:32], info=b"kemtls v1 channel key")
             channel_key = channel.key
-            mutual_auth = False
+            client_key_confirmation = False
+        else:
+            raise ValueError("Expected CLIENT_AUTH_KEY or CLIENT_AUTH_SKIP")
 
         # STEP 7: Finished — channel-binding MAC (Wiggers §3.2)
         # Authentication is implicit via decapsulation — verified by the client receiving this MAC.
@@ -217,10 +276,10 @@ class KEMTLSTCPServer:
         self._send_message(conn, {
             'type': 'FINISHED',
             'mac':  finished_mac,
-            'mutual_auth': mutual_auth,
-            'note': 'KEMTLS: authentication is implicit via KEM decapsulation (Wiggers 2020)',
+            'client_key_confirmation': client_key_confirmation,
+            'note': 'Server identity is authenticated by the independently pinned KEM public key and Finished MAC.',
         })
-        print(f"[7/7] Sent FINISHED MAC — implicit authentication verified")
+        print("[7/7] Sent server Finished MAC")
 
         # STEP 8: Receive and verify CLIENT_FINISHED MAC
         client_finished = self._recv_message(conn)
@@ -233,8 +292,11 @@ class KEMTLSTCPServer:
             digestmod=hashlib.sha3_256
         ).hexdigest()
         
-        if not hmac.compare_digest(client_finished.get('mac', ''), expected_client_mac):
-            raise ValueError("Client FINISHED MAC verification failed!")
+        received_client_mac = client_finished.get('mac', '')
+        if not isinstance(received_client_mac, str) or not hmac.compare_digest(
+            received_client_mac, expected_client_mac
+        ):
+            raise ValueError("Client FINISHED MAC verification failed")
             
         print(f"[8/8] Bidirectional channel binding verified")
         return channel, kem_pk, server_nonce
@@ -366,6 +428,8 @@ class KEMTLSTCPServer:
         print("="*70)
         print(f"  Listen          : {self.host}:{self.port}")
         print(f"  KEM Identity    : {KEM_ALG}")
+        print(f"  Identity file   : {self.handshake.key_file}")
+        print(f"  Key fingerprint : {self.handshake.fingerprint}")
         print(f"  Channel Cipher  : AES-256-GCM")
         print(f"  Session TTL     : {SESSION_TTL}s")
         print("="*70 + "\n")
