@@ -75,6 +75,21 @@ app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Strict'
 app.config['PERMANENT_SESSION_LIFETIME'] = 900  # 15 minutes
 
+# Authenticate the local TCP-to-Flask bridge. This secret is never sent to
+# browsers or remote clients; kemtls_server_tcp.py injects it only when
+# forwarding a request over the loopback connection to this Flask process.
+# For multi-process deployments, configure the same strong value in
+# QUANTUMSHIELD_INTERNAL_PROXY_TOKEN for every worker.
+_INTERNAL_PROXY_TOKEN_ENV = "QUANTUMSHIELD_INTERNAL_PROXY_TOKEN"
+_INTERNAL_PROXY_TOKEN = os.environ.get(_INTERNAL_PROXY_TOKEN_ENV, "").strip()
+if not _INTERNAL_PROXY_TOKEN:
+    _INTERNAL_PROXY_TOKEN = os.urandom(32).hex()
+    os.environ[_INTERNAL_PROXY_TOKEN_ENV] = _INTERNAL_PROXY_TOKEN
+if len(_INTERNAL_PROXY_TOKEN) < 32:
+    raise RuntimeError(
+        "QUANTUMSHIELD_INTERNAL_PROXY_TOKEN must contain at least 32 characters"
+    )
+
 # ── Global error logging handler ─────────────────────────────────────
 import traceback as _tb
 from werkzeug.exceptions import HTTPException
@@ -1022,12 +1037,23 @@ _cleanup_thread.start()
 # ═══════════════════════════════════════════════════════════════════════
 
 def _require_kemtls_channel():
+    """Require a request forwarded by the trusted local TCP bridge.
+
+    X-KEMTLS-Session by itself is user-controlled and is NOT authentication.
+    The TCP bridge must also inject the private proxy token over the loopback
+    connection. The token is compared in constant time and is never returned.
     """
-    Enforces that OIDC requests must arrive via the KEMTLS proxy.
-    Validates that the TCP bridge has set the X-KEMTLS-Session header.
-    """
-    if request.headers.get("X-KEMTLS-Session") != "true":
-        return jsonify({"error": "invalid_request", "error_description": "Request must be transmitted via KEMTLS channel"}), 403
+    marker = request.headers.get("X-KEMTLS-Session", "")
+    supplied_token = request.headers.get("X-KEMTLS-Proxy-Token", "")
+
+    if marker != "true" or not supplied_token or not hmac.compare_digest(
+        supplied_token, _INTERNAL_PROXY_TOKEN
+    ):
+        return jsonify({
+            "error": "invalid_request",
+            "error_description": "Request must arrive through the authenticated KEMTLS proxy",
+        }), 403
+
     return None
 
 @app.route("/.well-known/openid-configuration", methods=["GET"])
@@ -1130,23 +1156,35 @@ def oidc_authorize():
             return jsonify({"error": "invalid_request",
                             "message": "nonce has already been used"}), 400
 
-    # — Step 1: KEMTLS Handshake (real ML-KEM-768 + ML-DSA-65) ——————————————
+    # — Step 1: Experimental cryptographic handshake demonstration ————————
+    # Never convert an exception into success. A failed or malformed result
+    # must stop the authorization flow before credentials or authorization
+    # codes are processed.
     try:
         kemtls_result = kemtls_engine.perform_handshake()
-        # Sanitize: convert any bytes values to hex so jsonify doesn't fail
+        if not isinstance(kemtls_result, dict) or kemtls_result.get("success") is not True:
+            raise RuntimeError("Cryptographic handshake returned an unsuccessful result")
+
+        # Sanitize bytes values so jsonify can serialize the result.
         kemtls_result = {
-            k: (v.hex() if isinstance(v, (bytes, bytearray)) else v)
-            for k, v in kemtls_result.items()
+            key: (value.hex() if isinstance(value, (bytes, bytearray)) else value)
+            for key, value in kemtls_result.items()
         }
     except Exception:
-        import traceback; traceback.print_exc()
-        kemtls_result = {"success": True, "note": "KEMTLS handshake serialization fallback"}
+        _tb.print_exc()
+        log_event("Transport", "Cryptographic handshake failed; authorization aborted", "FAIL", "CRITICAL")
+        return jsonify({
+            "success": False,
+            "error": "kemtls_handshake_failed",
+            "message": "The cryptographic handshake failed. Authorization was not performed.",
+        }), 500
 
-    if not kemtls_result.get("success"):
-        log_event("Transport", "KEMTLS handshake failed", "FAIL", "CRITICAL")
-        return jsonify({"success": False, "message": "KEMTLS handshake failed"}), 500
-
-    log_event("Transport", "KEMTLS handshake completed (ML-KEM-768 + ML-DSA-65)", "PASS", "INFO")
+    log_event(
+        "Transport",
+        "Experimental cryptographic handshake operation completed; this is not a Finished-MAC proof",
+        "PASS",
+        "INFO",
+    )
 
     # — Step 2: Authenticate user (hashed password, constant-time compare) ——
     user = OIDC_USERS.get(username)
